@@ -8,33 +8,123 @@
 ;;; Code:
 
 ;; [[file:readme.org::*Garbage Collection & file-name-handler][Garbage Collection & file-name-handler:1]]
-(let (
-      ;; (gc-cons-threshold most-positive-fixnum)
-      (file-name-handler-alist nil)
-      )
-  )
+;;; 启动期移除 file-name-handler-alist
+;; 为什么：启动期每个文件路径都要过一次 handler 匹配，129 个包与 lib/ 子模块下
+;;   这是一笔固定的常数开销；置 nil 后路径解析直达文件系统。
+;; 为什么这样恢复：命令行参数可能含 /ssh: 等远程路径，故在 command-line-1 期间
+;;   临时恢复；emacs-startup-hook 里用 append + delete-dups 合并而非覆盖，避免丢掉
+;;   启动期间由 TRAMP 新注册的 handler。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Performance: File-name-handler-alist」(L311–359)。
+(defvar my--old-file-name-handler-alist
+  (default-toplevel-value 'file-name-handler-alist))
+(set-default-toplevel-value 'file-name-handler-alist nil)
+
+(defun my--respect-file-handlers (fn args-left)
+  "命令行参数里可能含 /ssh: 等远程路径，此阶段临时恢复 handler."
+  (let ((file-name-handler-alist
+         (if args-left my--old-file-name-handler-alist
+           file-name-handler-alist)))
+    (funcall fn args-left)))
+(advice-add 'command-line-1 :around #'my--respect-file-handlers)
+
+(defun my--restore-file-name-handler-alist ()
+  "合并而非覆盖，保留启动期间由 tramp 等新增的 handler."
+  (advice-remove 'command-line-1 #'my--respect-file-handlers)
+  (set-default-toplevel-value
+   'file-name-handler-alist
+   (delete-dups (append file-name-handler-alist
+                        my--old-file-name-handler-alist))))
+(add-hook 'emacs-startup-hook #'my--restore-file-name-handler-alist 101)
 ;; Garbage Collection & file-name-handler:1 ends here
 
 ;; [[file:readme.org::*Garbage Collection & file-name-handler][Garbage Collection & file-name-handler:2]]
+;;; Garbage collection
+;; 为什么：启动期抬高阈值，避免边加载边回收；恢复点放在 emacs-startup-hook 且
+;;   延迟 1 秒，是因为 after-init-hook 之后还有 emacs-startup-hook /
+;;   window-setup-hook，过早降阈值会把启动期垃圾一次收完并触发第二次 GC。
+;;   阈值取 32 MB 而非 10 MB：129 个包与 lib/ 子模块的长驻内存下，10 MB 会让
+;;   日常编辑的 GC 过于频繁。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Garbage collection」
+;;   (L36–77, L178–204)，32 MB 见 minimal-emacs-gc-cons-threshold (L68)。
 (setq gc-cons-threshold most-positive-fixnum) ; Don't collect garbage when init
-;; (setq gc-cons-threshold (* 500 1024 1024)) ; 500 MiB
-
-;; Restore/decrease GC after startup
-(add-hook 'after-init-hook
+(add-hook 'emacs-startup-hook
           (lambda ()
-            (setq gc-cons-threshold (* 10 1024 1024)) ; default 800000
-            (message "gc-cons-threshold restored to %S"
-                     gc-cons-threshold)))
+            (if noninteractive
+                (setq gc-cons-threshold (* 32 1024 1024))
+              (run-with-timer
+               1 nil
+               (lambda ()
+                 (setq gc-cons-threshold (* 32 1024 1024))
+                 (message "gc-cons-threshold restored to %S"
+                          gc-cons-threshold)))))
+          105)
 ;; Garbage Collection & file-name-handler:2 ends here
 
 ;; [[file:readme.org::*load][load:1]]
-;; (setq load-prefer-newer t)
-(setq load-prefer-newer noninteractive)
+;; 为什么：本配置由 Org auto-tangle 生成 .el，交互会话若优先加载 .elc，
+;;   tangle 产出新源文件后会吃到过期字节码。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Load pre-early-init.el」(L123)。
+(setq load-prefer-newer t)
 ;; load:1 ends here
 
 ;; [[file:readme.org::*native-compilation][native-compilation:1]]
-(setq inhibit-automatic-native-compilation t)
+;; 为什么：本机构建带 native-comp（有 eln-cache），保持 JIT 默认开启可让新装的
+;;   包自动本地编译。Emacs 32.0.50 已移除 inhibit-automatic-native-compilation，
+;;   设置它只会产生一个无人读取的自由变量；若需禁用后台编译应设
+;;   native-comp-jit-compilation 为 nil。
+;; 依据：Emacs 32.0.50 本机实测（emacs -Q --batch 检查 boundp）。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Native compilation and Byte compilation」(L206–212)。
 ;; native-compilation:1 ends here
+
+;; [[file:readme.org::*启动期性能与默认值（参考 minimal-emacs.d）][启动期性能与默认值（参考 minimal-emacs.d）:1]]
+;;; 双向文本与重绘
+;; 为什么：中文长行不需要双向文本重排，关掉 bidi 可省去每次重绘的段落扫描；
+;;   输入时跳过 fontify、不重绘非焦点窗口、保留字体缓存，都是压低敲键到显示的
+;;   延迟——这是 129 个包的配置里最容易被感知的一档。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Performance: Miscellaneous options」(L255–302)；init.el
+;;   「Buffer management」(L145–160)、「Scrolling」(L380–425)、「Cursor」(L412–440)。
+(setq bidi-inhibit-bpa t
+      inhibit-compacting-font-caches t
+      redisplay-skip-fontification-on-input t
+      fast-but-imprecise-scrolling t
+      highlight-nonselected-windows nil)
+(setq-default bidi-display-reordering 'left-to-right
+              bidi-paragraph-direction 'left-to-right
+              cursor-in-non-selected-windows nil)
+;; 启动期性能与默认值（参考 minimal-emacs.d）:1 ends here
+
+;; [[file:readme.org::*启动期性能与默认值（参考 minimal-emacs.d）][启动期性能与默认值（参考 minimal-emacs.d）:2]]
+;;; 启动杂项
+;; 为什么：auto-mode-case-fold 免去 auto-mode-alist 第二次大小写不敏感扫描；
+;;   ffap-machine-p-known 设 reject 避免把域名当主机去探测；收窄 VC 后端去掉
+;;   用不到的后端；关掉 frame 隐式重排与 X resources 读取，减少启动期无关工作。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L220–245)、
+;;   「Performance: Miscellaneous options」(L255–292)；init.el「VC」(L263–276)。
+(setq auto-mode-case-fold nil
+      process-adaptive-read-buffering nil
+      ffap-machine-p-known 'reject
+      frame-inhibit-implied-resize t
+      window-resize-pixelwise nil
+      inhibit-x-resources t
+      vc-handled-backends '(Git SVN Hg RCS))
+;; 启动期性能与默认值（参考 minimal-emacs.d）:2 ends here
+
+;; [[file:readme.org::*启动期性能与默认值（参考 minimal-emacs.d）][启动期性能与默认值（参考 minimal-emacs.d）:3]]
+;;; 安全
+;; 为什么：让初始化期的下载也走证书校验，凭据只从加密的 ~/.authinfo.gpg 读取，
+;;   打开不可信文件时不执行 eval: 本地变量；与 custom-file 放在 var/ 避免 token
+;;   入库是同一套思路。
+;; tls-checktrust 在 Emacs 32 已移除，故不设置（本机 boundp 实测）。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Security」(L494–506)、
+;;   init.el「Misc」(L73–99)。
+(setq gnutls-verify-error t
+      gnutls-min-prime-bits 3072
+      auth-sources '("~/.authinfo.gpg")
+      enable-local-eval nil)
+;; 启动期性能与默认值（参考 minimal-emacs.d）:3 ends here
 
 ;; [[file:readme.org::*Profile][Profile:2]]
 ;; Profile emacs startup
@@ -62,7 +152,7 @@
 ;; }}}
 ;; Startup:1 ends here
 
-;; [[file:readme.org::*python][python:1]]
+;; [[file:readme.org::#early-python][python:1]]
 (setq python-shell-interpreter "python3")
 ;; python:1 ends here
 
@@ -87,8 +177,14 @@
 ;; 所以仍然 require + 用 with-demoted-errors 兜住，避免中断启动。
 (with-demoted-errors "warning-suppress config: %S"
   (require 'warnings)
-  (add-to-list 'warning-suppress-log-types '(files missing-lexbind-cookie)))
-;; (add-to-list 'warning-suppress-log-types '((defvaralias))) ; FIXME
+  (add-to-list 'warning-suppress-log-types '(files missing-lexbind-cookie))
+  ;; 为什么：第三方包常见「缺 lexical-binding cookie」「defvaralias」等良性警告，
+  ;;   用 add-to-list 而非 setq 是为了不覆盖别处已注册的类型。
+  ;; 参考：jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L232–245)。
+  (dolist (type '((defvaralias) (lexical-binding)))
+    (add-to-list 'warning-suppress-types type))
+  (add-to-list 'warning-inhibit-types '(files missing-lexbind-cookie))
+  (setq ad-redefinition-action 'accept))
 ;; error
 ;; }}}
 ;; Backtrace & debug: warning error:1 ends here
@@ -275,7 +371,7 @@
 ;; }}}
 ;; open file:1 ends here
 
-;; [[file:readme.org::*frame][frame:2]]
+;; [[file:readme.org::#early-frame][frame:2]]
 ;; UI
 ;; {{{
 ;; (push '(fullscreen . maximized) default-frame-alist)
@@ -330,10 +426,18 @@
         ;; ("melpa-stable"        . "https://stable.melpa.org/packages/")
         ;; ("melpa-tsinghua"      . "http://mirrors.tuna.tsinghua.edu.cn/elpa/melpa/")
         ;; ("melpa-ustc"          . "http://mirrors.ustc.edu.cn/elpa/melpa/")
-        ;; ("nongnu"              . "https://elpa.nongnu.org/nongnu/")
+        ("nongnu"              . "https://elpa.nongnu.org/nongnu/")
         ;; ("nongnu-devel"        . "https://elpa.nongnu.org/devel/")
         ;; ("nongnu-ustc"         . "http://mirrors.ustc.edu.cn/elpa/nongnu/")
         ))
+
+;; 为什么：安装时优先 GNU/NonGNU 稳定源，减少装到 MELPA 快照的不稳定版本；
+;;   保留原有的 "elpa" key 是为了不影响 package-pinned-packages 之类的引用。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Package」(L508–536)。
+(setq package-archive-priorities
+      '(("elpa"   . 99)
+        ("nongnu" . 80)
+        ("melpa"  . 70)))
 ;; (setq package-archive-priorities
 ;; '(
 ;;         ("elpa"                       . 22)
@@ -393,6 +497,6 @@
 ;; }}}
 ;; package load-path:1 ends here
 
-;; [[file:readme.org::*File End][File End:1]]
+;; [[file:readme.org::#early-file-end][File End:1]]
 ;;; early-init.el ends here
 ;; File End:1 ends here

@@ -4,6 +4,34 @@
 
 ;; Date: 2023-02-08T23:45:08+0800
 
+;; [[file:readme.org::*配置自检：tangle 生效清单][配置自检：tangle 生效清单:1]]
+(defun my/tangle-manifest ()
+  "列出当前 Org 文件里所有会 tangle 的代码块.
+输出三列：目标文件 / 块名 / Org 源行号，结果写入 *tangle manifest*.
+在 readme.org 的 buffer 中调用。"
+  (interactive)
+  (require 'ob-tangle)
+  (unless (derived-mode-p 'org-mode)
+    (user-error "请在 readme.org 的 Org buffer 中调用"))
+  (let ((rows nil))
+    (dolist (entry (org-babel-tangle-collect-blocks))
+      (dolist (block (cdr entry))
+        (push (list (file-name-nondirectory (car entry))
+                    (or (nth 4 block) "-")
+                    (number-to-string (nth 1 block)))
+              rows)))
+    (with-current-buffer (get-buffer-create "*tangle manifest*")
+      (erase-buffer)
+      (org-mode)
+      (insert "| 目标 | 块名 | Org 行 |\n|---\n")
+      (dolist (row (nreverse rows))
+        (insert (format "| %s | %s | %s |\n"
+                        (nth 0 row) (nth 1 row) (nth 2 row))))
+      (org-table-align)
+      (goto-char (point-min))
+      (display-buffer (current-buffer)))))
+;; 配置自检：tangle 生效清单:1 ends here
+
 ;; [[file:readme.org::*describe-random-interactive-function][describe-random-interactive-function:1]]
 ;; random function
 ;; {{{
@@ -44,9 +72,14 @@ Consider only documented, non-obsolete functions."
 ;;
 (package-initialize) ;; pair with (setq package-enable-at-startup nil) ;; early-init
 ;;
-;; 防止反复调用 package-refresh-contents 影响加载速度
-(when (not package-archive-contents)
-  (package-refresh-contents))
+;; 为什么：缓存缺失时同步刷新会静默卡在 MELPA 请求上；交互会话先确认并设 10 秒
+;;   超时，无人值守（noninteractive）时直接跳过，避免启动被提示阻塞。
+;; 依据：本机既有配置（仅在缓存缺失时刷新的约定）与国内网络下 MELPA 同步请求
+;;   可能长时间无响应的实际环境；此为针对本机的调整，非上游配置。
+(when (and (not package-archive-contents)
+           (not noninteractive))
+  (when (y-or-n-p-with-timeout "包索引缓存缺失，现在刷新 package archives？" 10 nil)
+    (package-refresh-contents)))
 ;;
 ;; https://emacs-china.org/t/topic/2671/13
 ;; 把刷新的代码放到对包检查的代码里，避免不缺包的情况下联网查询的操作。
@@ -60,6 +93,10 @@ Consider only documented, non-obsolete functions."
 ;; package initialize:1 ends here
 
 ;; [[file:readme.org::*package list][package list:1]]
+;; 为什么：list-packages 默认在包名后拼版本号，关掉后列表更紧凑；已选包清单
+;;   交给 package.el 自动维护，不在这里手工同步。
+;; 依据：本机既有配置（package-selected-packages 由 package-install 自动写入）；
+;;   下方 :tangle no 块是同一份清单的人工副本。非上游配置。
 (setq package-list-unversioned t)
 ;; package list:1 ends here
 
@@ -77,27 +114,28 @@ Consider only documented, non-obsolete functions."
            for req-names = (cl-loop for it in (package-desc-reqs desc)
                                     collect (car it))
            collect (cons pkg req-names)))
-;; (setq info (get-pkg-reqs-alist))
-
-(setq info (my/emacs-package-dependency))
-
-;; (with-temp-file "/tmp/g.dot"
-(with-temp-file (expand-file-name
-                 "assets/emacs-package-dependency.dot"
-                 (concat user-emacs-directory)
-                 )
-  (insert "digraph G {")
-  (insert (mapconcat #'identity
-                     (cl-loop for pkg-reqs in info
-                              for pkg = (car pkg-reqs)
-                              for reqs = (cdr pkg-reqs)
-                              nconcing (cl-loop for req in reqs
-                                                collect
-                                                (format
-                                                 "\"%s\" -> \"%s\";\n"
-                                                 pkg
-                                                 req)))))
-  (insert "}"))
+;; 为什么：依赖图只是诊断产物，不应占用启动路径；写成交互式函数后，遍历
+;;   package-alist 与写 dot 文件只在显式调用时发生。
+;; 依据：本机既有配置（assets/emacs-package-dependency.dot 的诊断需求），
+;;   非上游配置。
+(defun my/emacs-package-dependency-dot ()
+  "生成包依赖图到 assets/emacs-package-dependency.dot."
+  (interactive)
+  (let ((info (my/emacs-package-dependency)))
+    (with-temp-file (expand-file-name
+                     "assets/emacs-package-dependency.dot"
+                     user-emacs-directory)
+      (insert "digraph G {")
+      (insert (mapconcat #'identity
+                         (cl-loop for pkg-reqs in info
+                                  for pkg = (car pkg-reqs)
+                                  for reqs = (cdr pkg-reqs)
+                                  nconcing (cl-loop for req in reqs
+                                                    collect
+                                                    (format
+                                                     "\"%s\" -> \"%s\";\n"
+                                                     pkg req)))))
+      (insert "}"))))
 ;; }}}
 ;; package dependency graph:1 ends here
 
@@ -110,9 +148,12 @@ Consider only documented, non-obsolete functions."
 ;; 该全局开关会让**第三方文件**里的 (use-package ...) 在宏展开期就去 package-install，
 ;; 例如 shrface/config.el 里的 (use-package anki ...) 会因 anki 不存在而硬报错。
 ;; 需要自动安装的 stanza 一律显式写 :ensure t。
-(setq use-package-verbose t)
+;; 为什么：use-package 的逐包计时与统计只在排错时有用，常开会给 63 个声明
+;;   逐个记日志；绑到 init-file-debug 后仅 --debug-init 时启用。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Package」(L516)。
+(setq use-package-verbose init-file-debug)
 (setq use-package-enable-imenu-support t)
-(setq use-package-compute-statistics t)
+(setq use-package-compute-statistics nil)
 (setq use-package-expand-minimally t)
 
 ;; (unless (package-installed-p 'use-package)
@@ -758,10 +799,128 @@ buffer is not visiting a file."
 ;; [[file:readme.org::*chunk][chunk:1]]
 ;; chunk
 ;; {{{
-;; Increase how much is read from processes in a single chunk (default is 4kb)
-(setq read-process-output-max #x10000) ;; 64kb
+;; 为什么：进程单次读取默认只有 4 KB，eglot / lsp-bridge 的补全列表、诊断这类
+;;   大 JSON-RPC 响应会被切成几十块；从 1 MB 提到 4 MB 可一次读完更大的响应，
+;;   代价是单次读取多占一点内存。
+;; 参考：purcell/emacs.d · init.el「Process performance tuning」(L31)；
+;;   初版 1 MB 见 jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L226)。
+(setq read-process-output-max (* 4 1024 1024))
+
+;; 为什么：启动耗时与 GC 次数只在 *Messages* 留一行，便于对比改动前后；本机未
+;;   启用 desktop，故不照抄上游的 desktop-globals-to-save 变量清单。
+;; 参考：purcell/emacs.d · lisp/init-sessions.el (L33–62)、
+;;   redguardtoo/emacs.d · init.el (L164–169)。
+(add-hook 'after-init-hook
+          (lambda ()
+            (message "启动耗时 %.3fs · GC %d 次"
+                     (- (float-time after-init-time) (float-time before-init-time))
+                     gcs-done)))
 ;; }}}
 ;; chunk:1 ends here
+
+;; [[file:readme.org::*文件与编辑默认值（参考 minimal-emacs.d）][文件与编辑默认值（参考 minimal-emacs.d）:1]]
+;;; 文件与编辑默认值
+;; 为什么：少弹同类文件 / 大文件警告，M-x 补全过滤掉不适用的命令，同名 buffer
+;;   显示更明确的路径，搜索高亮零延迟；sentence-end-double-space nil 贴合中文
+;;   句号习惯，require-final-newline 保证保存时补末尾换行。
+;; 注意：Emacs 32 已移除 help-enable-completion-autoload 与
+;;   help-enable-symbol-autoload，故只设 help-enable-autoload；关掉自动加载与
+;;   额外的文件遍历可少做无关工作。
+;; 参考：jamescherti/minimal-emacs.d · init.el「Files」(L184–209)、
+;;   「Text editing, indent, font, and formatting」(L427–503)、
+;;   「Help」(L560–573)、「Misc」(L73–102)。
+(require 'uniquify)
+(setq find-file-suppress-same-file-warnings t
+      large-file-warning-threshold (* 100 1024 1024)
+      kill-do-not-save-duplicates t
+      uniquify-buffer-name-style 'forward
+      ;; 为什么：同名 buffer 用「 • 」分隔更易读，kill 后立即重排、星号临时
+      ;;   buffer 不参与区分；关文件对话框避免 macOS 弹原生面板；fringe 标出
+      ;;   buffer 末尾空行；font-lock 不再延迟以让高亮即时可见。
+      ;; 参考：purcell/emacs.d · lisp/init-uniquify.el (L8–11)、
+      ;;   lisp/init-gui-frames.el (L19–21)、init.el (L31–32)；
+      ;;   redguardtoo/emacs.d · lisp/init-essential.el (L151–157, L162–166)。
+      uniquify-separator " • "
+      uniquify-after-kill-buffer-p t
+      uniquify-ignore-buffers-re "^\\*"
+      use-file-dialog nil
+      indicate-empty-lines t
+      jit-lock-defer-time 0
+      lazy-highlight-initial-delay 0
+      truncate-string-ellipsis "..."
+      require-final-newline t
+      sentence-end-double-space nil
+      read-extended-command-predicate #'command-completion-default-include-p
+      help-enable-autoload nil
+      find-library-include-other-files nil)
+;; 文件与编辑默认值（参考 minimal-emacs.d）:1 ends here
+
+;; [[file:readme.org::*文件与编辑默认值（参考 minimal-emacs.d）][文件与编辑默认值（参考 minimal-emacs.d）:2]]
+;;; Minibuffer、窗口与 VC
+;; 为什么：minibuffer 只增不减避免跳高，宽屏下优先左右分屏，show-paren 零延迟且
+;;   点在括号内也高亮，git diff 用 histogram 算法更快。
+;; 参考：jamescherti/minimal-emacs.d · init.el「Minibuffer」(L104–112)、
+;;   「Frames and windows」(L369–377)、「Show-paren」(L138–144)、
+;;   「Auto revert」(L340–347)、「VC」(L263–276)。
+(setq resize-mini-windows 'grow-only
+      max-mini-window-height 0.33
+      split-width-threshold 170
+      split-height-threshold nil
+      ;; 为什么：分屏时按内容比例分配尺寸更均衡；光标闪烁节奏放缓；编译输出
+      ;;   自动滚动；grep 命中强制高亮（Emacs 32 默认是 auto-detect）。
+      ;; 参考：purcell/emacs.d · lisp/init-windows.el (L117)、
+      ;;   lisp/init-editing-utils.el (L17)、init-compile.el (L5)、init-grep.el (L5)。
+      window-combination-resize t
+      blink-cursor-interval 0.4
+      compilation-scroll-output t
+      grep-highlight-matches t
+      window-divider-default-places t
+      show-paren-delay 0.1
+      show-paren-when-point-inside-paren t
+      prettify-symbols-unprettify-at-point 'right-edge
+      global-auto-revert-non-file-buffers t
+      vc-git-diff-switches '("--histogram"))
+
+;; 为什么：触控板横向滑动会触发 <wheel-left/right> 乱滚，禁用横向滚轮及其
+;;   double/triple 变体即可；Emacs 32 的 mouse-wheel-scroll-amount 默认值已含
+;;   meta/control 的文字缩放绑定，故不照抄 purcell 的旧三件套覆盖掉它们。
+;; 参考：purcell/emacs.d · lisp/init-osx-keys.el (L9–14)；
+;;   取值差异见本机 Emacs 32.0.50 实测（默认含 text-scale 分支）。
+(dolist (multiple '("" "double-" "triple-"))
+  (dolist (direction '("right" "left"))
+    (global-set-key (kbd (concat "<" multiple "wheel-" direction ">")) #'ignore)))
+;; 文件与编辑默认值（参考 minimal-emacs.d）:2 ends here
+
+;; [[file:readme.org::*Emacs 31 / 32 新增默认值（参考 GNU NEWS）][Emacs 31 / 32 新增默认值（参考 GNU NEWS）:1]]
+;;; 替换与删除的即时反馈
+;; 为什么：query-replace 输入替换文本时实时预览，\1 这类反向引用展开成什么
+;;   一眼可见，不必提交后再撤销；没有活动区域时 C-w 按词删除，不再报
+;;   「mark is not active」；delete-pair 删括号后留下 mark，C-x C-x 可回看范围。
+;; 注意：query-replace-show-preview 用本机实测合法的 'both。远端 master 已把
+;;   符号改名为 replace-preview-both / replace-preview-only-replacement，本机
+;;   32.0.50 的 defcustom :type 仍只认 'replacement-only / 'both / 函数，
+;;   照远端文档抄会静默失效。\, 与 \# 替换不参与预览。
+;; 参考：GNU Emacs 32.1 · etc/NEWS「Editing Changes in Emacs 32.1」
+;;   （query-replace-show-preview）；GNU Emacs 31.1 · etc/NEWS.31
+;;   「Editing Changes in Emacs 31.1」（kill-region-dwim / delete-pair-push-mark）。
+;; 依据：本机 Emacs 32.0.50 实测三个变量的 defcustom :type 与默认值。
+(setq query-replace-show-preview 'both
+      kill-region-dwim 'emacs-word
+      delete-pair-push-mark t)
+;; Emacs 31 / 32 新增默认值（参考 GNU NEWS）:1 ends here
+
+;; [[file:readme.org::*Emacs 31 / 32 新增默认值（参考 GNU NEWS）][Emacs 31 / 32 新增默认值（参考 GNU NEWS）:2]]
+;;; 注释标题也能当大纲
+;; 为什么：本配置的 .el 与 .org 里有大量 ;;; * 与 ;; {{{ 风格的注释标题；
+;;   开启后 outline-minor-mode 会把它们识别为分级标题，可直接折叠与跳转。
+;; 注意：outline-use-comment-regexp 在 -Q 下未绑定，必须等 outline 加载后再设。
+;;   实测 setopt 与 setq 对未定义变量都不会报错，只会造出无人读取的自由变量，
+;;   所以用 with-eval-after-load 而不是顶层 setq。
+;; 参考：GNU Emacs 32.1 · etc/NEWS「Outline mode」
+;;   （outline-use-comment-regexp / outline-comment-regexp）。
+(with-eval-after-load 'outline
+  (setq outline-use-comment-regexp t))
+;; Emacs 31 / 32 新增默认值（参考 GNU NEWS）:2 ends here
 
 ;; [[file:readme.org::*auto-save][auto-save:1]]
 ;; auto-save: 定期预存，防止停电、系统崩溃等原因造成的数据损失
@@ -808,6 +967,31 @@ buffer is not visiting a file."
       kept-old-versions 6 ; oldest versions to keep when a new numbered backup is made (default: 2)
       kept-new-versions 9 ; newest versions to keep when a new numbered backup is made (default: 2)
       )
+;; 为什么：图片 / 压缩包 / 字体这类二进制文件每次保存都留一份版本化备份很浪费；
+;;   VC 管理的文件已有版本历史，不需要 Emacs 再备份一份。
+;; 参考：redguardtoo/emacs.d · lisp/init-essential.el (L120–138)。
+(require 'rx)
+(defun my/binary-file-name-p (file)
+  "按扩展名粗判二进制文件，用于跳过备份。"
+  (string-match-p
+   (rx "." (or "png" "jpg" "jpeg" "gif" "webp" "avif" "pdf" "zip" "gz"
+               "bz2" "xz" "tar" "7z" "rar" "mp3" "mp4" "mov" "wav"
+               "woff" "woff2" "ttf" "otf" "exe" "dll" "so" "dylib"
+               "class" "o" "a" "sqlite" "db" "parquet" "pyc" "elc") eos)
+   (downcase (file-name-nondirectory file))))
+(setq backup-enable-predicate
+      (lambda (file)
+        (and (normal-backup-enable-predicate file)
+             (not (my/binary-file-name-p file))))
+      vc-make-backup-files nil)
+
+;; 为什么：远程文件的备份不该落到本地 temporary-file-directory；按 TRAMP 手册
+;;   的约定让它们留在远端原目录。Emacs 32 的 tramp-chunksize 文档明确说设为非 nil
+;;   反而降低性能、仅在报错提示时才需要，故不照抄上游的 8192。
+;; 参考：redguardtoo/emacs.d · lisp/init-essential.el (L141–146)；
+;;   GNU TRAMP Manual「Auto-save and Backup」；本机 Emacs 32.0.50 变量文档实测。
+(with-eval-after-load 'tramp
+  (push (cons tramp-file-name-regexp nil) backup-directory-alist))
 ;; }}}
 ;; backup:1 ends here
 
@@ -1110,6 +1294,9 @@ project."
 ;; project:1 ends here
 
 ;; [[file:readme.org::*mibuffer][mibuffer:1]]
+;; 为什么：M-SPC 原本绑定 cycle-spacing，改绑 execute-extended-command 后，
+;;   命令入口与下面 H- / C- 两组历史与补全导航键形成一致的操作路径。
+;; 参考：https://emacs-china.org/t/ctrl-meta/18076 （Ctrl / Meta 按键方案）。
 (use-package minibuffer
   :ensure nil
   :defer t
@@ -1152,10 +1339,18 @@ project."
 ;; completion style, fido-mode override completion-styles
 (setq completion-styles '(basic substring initials partial-completion flex))
 (setq completion-cycle-threshold 15)
-(setq completions-format 'vertical) ; one-column
+;; 为什么：*Completions* 的显示参数统一定义在本生效块。package.org 里另有
+;;   一份同名设置，但那一块是不生成代码的归档块，从未生效；两处各留一套值
+;;   只会让人误判哪个生效，故以本块为唯一来源。取值让候选单列对齐、帮助
+;;   按需出现、上限 20 行并显示详细注解，与 vertico 的候选展示保持一致。
+;; 参考：redguardtoo/emacs.d · lisp/init-completing-read.el (L66–69)；
+;;   purcell/emacs.d · lisp/init-minibuffer.el；取值合法性见本机 Emacs 32.0.50
+;;   的 custom-type 实测（one-column / visible 均为合法选项）。
+(setq completions-format 'one-column
+      completions-max-height 20
+      completion-auto-help 'visible
+      completions-detailed t)
 ;; (setq completions-header-format nil)
-(setq completions-max-height 18)
-(setq completion-auto-help 'always)
 (setq completion-auto-select 'second-tab)
 (setq enable-recursive-minibuffers t)
 ;; }}}
@@ -1292,6 +1487,22 @@ Use `mct-sort-sort-by-alpha-length' if no history is available."
 ;; hippie-expand:1 ends here
 
 ;; [[file:readme.org::*tree-sitter: treesit][tree-sitter: treesit:1]]
+;;; Tree-sitter grammar 的按需安装
+;; 为什么：本机 ~/.emacs.d/tree-sitter/ 缺 go grammar（实测
+;;   treesit-language-available-p 'go 为 nil，只有 gomod）。31.1 起核心内置了
+;;   各语言的 grammar 源，treesit-auto-install-grammar 默认就是 'ask，打开需要
+;;   该语言的 mode 时 Emacs 会询问是否下载编译，不必再手工登记仓库与 commit。
+;; 因此这里刻意不设置该变量：本机默认值已经是 'ask，写一行幂等的 setq 只会
+;;   制造「配置控制了这个行为」的错觉。需要补装时用
+;;   M-x treesit-install-language-grammar。
+;; 取舍：不设 'always。自动安装仍需联网与 C 编译器，放在启动期会拖慢启动；
+;;   多机共享 ~/.emacs.d 时不同架构编出的 .so 会互相覆盖。
+;; 参考：GNU Emacs 31.1 · etc/NEWS.31「Changes in Emacs 31.1」
+;;   （treesit-auto-install-grammar / treesit-enabled-modes）。
+;; 依据：本机 Emacs 32.0.50 实测，加载 treesit 后该选项存在且默认值为 'ask。
+;; tree-sitter: treesit:1 ends here
+
+;; [[file:readme.org::*tree-sitter: treesit][tree-sitter: treesit:2]]
 ;; tree-sitter
 ;; {{{
 ;; Use the built-in treesit and load all language grammars
@@ -1333,7 +1544,7 @@ Use `mct-sort-sort-by-alpha-length' if no history is available."
   (add-to-list
    'auto-mode-alist '("\\(?:CMakeLists\\.txt\\|\\.cmake\\)\\'" . cmake-ts-mode)))
 ;; }}}
-;; tree-sitter: treesit:1 ends here
+;; tree-sitter: treesit:2 ends here
 
 ;; [[file:readme.org::*基本编辑][基本编辑:1]]
 ;; https://github.com/Eason0210/.emacs.d/
@@ -1803,7 +2014,7 @@ occurence of CHAR."
 ;; }}}
 ;; 大纲与折叠 outline & fold:2 ends here
 
-;; [[file:readme.org::*imenu][imenu:1]]
+;; [[file:readme.org::#outline-imenu][imenu:1]]
 (use-package imenu
   :ensure nil
   :hook (font-lock-mode . my/try-to-add-imenu)
@@ -1833,7 +2044,7 @@ occurence of CHAR."
 ;;  (lambda () (setq imenu-generic-expression sql-imenu-generic-expression)))
 ;; imenu:1 ends here
 
-;; [[file:readme.org::*narrow][narrow:1]]
+;; [[file:readme.org::#outline-narrow][narrow:1]]
 (use-package emacs
   :ensure nil
   :bind ("C-c n n" . my/narrow-or-widen-dwim)
@@ -1875,7 +2086,6 @@ narrowed."
   :ensure nil
   :bind
   (
-   ("C-x s" . eshell)
    ;; :map eshell-mode-map
    ;; (
    ;;("C-l" . eshell-clear)
@@ -1888,7 +2098,7 @@ narrowed."
   )
 ;; Eshell:1 ends here
 
-;; [[file:readme.org::*python][python:1]]
+;; [[file:readme.org::#init-python][python:1]]
 (use-package python
   :ensure nil
   :mode
@@ -1901,7 +2111,7 @@ narrowed."
   )
 ;; python:1 ends here
 
-;; [[file:readme.org::*frame][frame:1]]
+;; [[file:readme.org::#init-frame][frame:1]]
 ;; frame
 ;; {{{
 (setq frame-size-history t)
@@ -2350,6 +2560,9 @@ This command can be called when in a file buffer or in `dired'."
   ;; (setq org-fold-core-style "overlays")
   ;; (setq org-startup-indented t)
   (setq org-image-actual-width nil)
+  ;; Shift+方向键选区：非特殊上下文（标题/时间戳/列表项/属性行/表格）可用，
+  ;; 特殊上下文仍由 org 的 S-<left>/S-<right> 等键位接管；想全局生效改 'always
+  (setq org-support-shift-select t)
   (add-to-list 'auto-mode-alist
                '("\\.\\(org\\|org_archive\\|txt\\)$" . org-mode))
   (add-to-list 'org-file-apps '("\\.odp" . "open %s"))
@@ -2374,13 +2587,17 @@ all open tasks in current Org buffer
   )
 ;; basic:1 ends here
 
-;; [[file:readme.org::*UI][UI:1]]
+;; [[file:readme.org::#org-ui][UI:1]]
 ;; (setq org-hide-leading-stars t) ; Omit headline-asterisks except the last one
 (setq org-src-fontify-natively t)  ; code block syntax highlight
 (setq org-fontify-todo-headline nil)
 (setq org-fontify-done-headline nil)
 
-;; org-mode Face for org-id links.                                      ; FIXME
+;; 为什么：org-id 链接的自定义 face 整段未启用，当前沿用 org-link 的默认外观；
+;;   下面这段 defface 与 org-link-set-parameters 留作备用方案，需要时再解注释。
+;; 依据：org-link-set-parameters 由 ol.el 提供，本机 -Q 实测未加载（fbound 为
+;;   nil），所以原实现用 with-eval-after-load 'ol 保证加载顺序。
+;; 参考：Emacs 自带 ol.el（org-link-set-parameters）与 org-faces（org-link face）。
 ;; (defface my-org-id-link
 ;;   '((t
 ;;      :inherit org-link
@@ -2394,7 +2611,7 @@ all open tasks in current Org buffer
 ;; }}}
 ;; UI:1 ends here
 
-;; [[file:readme.org::*narrow][narrow:1]]
+;; [[file:readme.org::#org-narrow][narrow:1]]
 ;; org-mode: head/title
 ;; (org-in-src-block-p)
 ;; {{{
@@ -2875,7 +3092,7 @@ all open tasks in current Org buffer
 (keymap-global-set "C-c M-k" #'my/insert-key-sequence)
 ;; insert key sequence:1 ends here
 
-;; [[file:readme.org::*File End][File End:1]]
+;; [[file:readme.org::#init-file-end][File End:1]]
 ;;; init.el ends here.
 ;; File End:1 ends here
 

@@ -1,0 +1,5 @@
+(((fundamental-mode mouse-drag-region "<down-mouse-1>") . 6)
+((fundamental-mode mouse-set-point "<mouse-1>") . 6)
+((fundamental-mode nil "<triple-wheel-up>") . 1)
+((fundamental-mode ns-open-file-select-line "<ns-open-file-line>") . 1)
+)

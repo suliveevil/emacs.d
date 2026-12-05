@@ -1,0 +1,3 @@
+(((fundamental-mode mouse-drag-region "<down-mouse-1>") . 1)
+((fundamental-mode nil "<mouse-1>") . 1)
+)

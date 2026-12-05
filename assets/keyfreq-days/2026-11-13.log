@@ -1,0 +1,5 @@
+(((fundamental-mode . mouse-drag-region) . 2)
+((fundamental-mode . mouse-set-point) . 1)
+((fundamental-mode . newline) . 1)
+((minibuffer-mode . save-buffers-kill-emacs) . 1)
+)

@@ -79,11 +79,30 @@
 ;; [[file:../package.org::*org-mac-link][org-mac-link:1]]
 ;; org-mac-link
 ;; {{{
+;; H-i = hyper。macOS GUI 下由 fn 键产生（ns-function-modifier 默认 hyper），
+;; 所以 H-i H-i 的可靠性取决于三件事，缺一条就表现为"在 org 里按了没反应"：
+;;   1. 库真的被 require —— 原来的 :bind 只生成 autoload，featurep 一直是 nil
+;;   2. 键绑在 org-mode-map —— 绑在 global-map 会被局部/minor mode 键位盖掉
+;;   3. 有一条不吃 hyper 的备用键 —— fn 被 Karabiner 改掉或输入法抢占时的退路
 (use-package org-mac-link
   :ensure nil
-  :bind
-  ("H-i H-i" . org-mac-link-get-link)
-  )
+  :after org
+  :demand t                        ; org 一加载就 require，不等第一次按键
+  :bind (:map org-mode-map
+              ("H-i H-i" . org-mac-link-get-link)
+              ("C-c g"   . org-mac-link-get-link)))
+
+(defun my/org-mac-link-check ()
+  "诊断 org-mac-link 是否已加载、绑定了哪些键。"
+  (interactive)
+  (message "lib=%s | loaded=%s | keys=%s | fn键=%s"
+           (or (locate-library "org-mac-link") "未找到")
+           (if (featurep 'org-mac-link) "yes" "no")
+           (if (fboundp 'org-mac-link-get-link)
+               (mapconcat #'key-description
+                          (where-is-internal 'org-mac-link-get-link) ", ")
+             "未定义")
+           (if (boundp 'ns-function-modifier) ns-function-modifier "n/a")))
 ;; }}}
 ;; org-mac-link:1 ends here
 
@@ -129,9 +148,12 @@
 
 ;; [[file:../package.org::*browser-hist][browser-hist:1]]
 (use-package browser-hist
+  ;; 为什么不以 sqlite 为前置：Emacs 内置 sqlite 可用时，browser-hist 直接调用
+  ;;   sqlite-open 而不 require 'sqlite，该 feature 不会自行出现；:after 会把
+  ;;   :bind/:commands 整体包进 eval-after-load，按键永远绑不上。
+  ;; 依据：本机实测 Emacs 32.0.50，sqlite-available-p=t、(featurep 'sqlite)=nil。
   :ensure nil
   :defer t
-  :after (sqlite)
   :bind
   ("H-s H-s" . browser-hist-search)
   :config
@@ -394,6 +416,10 @@
    :map minibuffer-mode-map
    ;; ("C-c C-l" . embark-collect)
    ("H-o"     . embark-export)
+   ;; 为什么：embark-act（C-;）、embark-collect（H-M-o）、embark-export（H-o）
+   ;;   已覆盖 minibuffer 内的导出 / 收集动作，无需再按 purcell 的写法往
+   ;;   vertico-map 补 C-c C-o / C-c C-l，避免同一动作两套键位。
+   ;; 参考：purcell/emacs.d · lisp/init-minibuffer.el (L9–13)；本机绑定核对。
    ;; ("C-c C-e" . embark-export)
    ;; ("C-d" . embark-act)
    )
@@ -759,6 +785,12 @@
         consult-async-refresh-delay 0.15
         consult-async-input-throttle 0.2
         consult-async-input-debounce 0.2)
+  ;; 为什么：预览策略定稿为 per-command，即保留下方 :config 里的
+  ;;   consult-customize 对个别命令指定 :preview-key，不启用全局
+  ;;   consult-preview-key nil（那会一刀切关掉所有预览）；purcell 用批量
+  ;;   consult-customize、redguardtoo 用全局 nil，两者不要同时启用。
+  ;; 参考：purcell/emacs.d · lisp/init-minibuffer.el (L23–33)、
+  ;;   redguardtoo/emacs.d · lisp/init-completing-read.el (L44)。
   ;; Optionally configure preview. The default value
   ;; is 'any, such that any key triggers the preview.
   ;; (setq consult-preview-key 'any)
@@ -890,6 +922,22 @@ Similar to `marginalia-annotate-symbol', but does not show symbol class."
   (setq vertico-resize nil) ; Grow and shrink the Vertico minibuffer
   ;; Optionally enable cycling for `vertico-next' and `vertico-previous'.
   (setq vertico-cycle t)
+  :config
+  ;; 为什么：vertico 自带的 repeat / suspend 扩展零新包，可恢复上次 minibuffer
+  ;;   会话或把当前会话挂起；savehist 已开启故历史可跨会话保留，且 readme.org
+  ;;   已设 enable-recursive-minibuffers t（vertico-suspend 的前提）。
+  ;; 注意：C-c C-r 在 d2-mode、C-c C-s 在 ebib 的局部 map 已有绑定，这两个
+  ;;   buffer 里会被局部键遮蔽，其余场景走全局绑定。
+  ;; 参考：redguardtoo/emacs.d · lisp/init-completing-read.el (L8–28)；
+  ;;   vertico 包内 vertico-repeat.el / vertico-suspend.el 头部用法说明。
+  (require 'vertico-repeat)
+  (require 'vertico-suspend)
+  (add-hook 'minibuffer-setup-hook #'vertico-repeat-save)
+  (keymap-global-set "C-c C-a" #'vertico-suspend)
+  (keymap-global-set "C-c C-r" #'vertico-repeat)
+  (keymap-global-set "C-c C-s" #'vertico-repeat-select)
+  (keymap-global-set "C-c C-p" #'vertico-repeat-previous)
+  (keymap-global-set "C-c C-n" #'vertico-repeat-next)
   )
 ;; vertico+posframe:1 ends here
 
@@ -1587,7 +1635,7 @@ Similar to `marginalia-annotate-symbol', but does not show symbol class."
 (use-package ace-window
   :ensure nil
   :bind
-  ("H-w H-w" . ace-window)
+  ("H-w H-a" . ace-window)
   :config
   (setq aw-keys '(?e ?a ?s ?d ?f ?g ?h ?j ?k ?l ?v ?n))
   )
@@ -2283,9 +2331,12 @@ Similar to `marginalia-annotate-symbol', but does not show symbol class."
 
 ;; [[file:../package.org::*empv: 视频播放控制][empv: 视频播放控制:1]]
 (use-package empv
+  ;; 为什么按需加载：:demand 与 :defer 同写时 defer 胜出，宏展开里没有 require，
+  ;;   整个 stanza 等于不存在；改为声明入口命令，首次调用时才加载。
+  ;; 依据：本机实测 Emacs 32.0.50 的 use-package 宏展开。
   :ensure nil
-  :demand t
   :defer t
+  :commands (empv-play empv-play-file)
   )
 ;; empv: 视频播放控制:1 ends here
 
@@ -2371,7 +2422,7 @@ Similar to `marginalia-annotate-symbol', but does not show symbol class."
   ;; 并提示 npm install -g @deepseek-ai/dsh。
   (add-to-list 'exec-path "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin")
   :commands (dsh-emacs dsh-emacs-new-session)
-  :bind ("C-c d" . dsh-emacs))
+  :bind ("C-c d h" . dsh-emacs))
 ;; dsh-emacs:1 ends here
 
 ;; [[file:../package.org::*File End][File End:1]]

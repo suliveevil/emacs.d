@@ -1,0 +1,3 @@
+(((minibuffer-mode save-buffers-kill-emacs "s-q") . 1)
+((org-mode save-buffer "s-s") . 1)
+)

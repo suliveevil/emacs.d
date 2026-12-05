@@ -1,0 +1,5 @@
+(((minibuffer-mode nil "TAB") . 1)
+((org-mode mouse-drag-region "<down-mouse-1>") . 13)
+((org-mode mouse-set-point "<mouse-1>") . 13)
+((org-mode org-cycle "TAB") . 26)
+)

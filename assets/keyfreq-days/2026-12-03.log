@@ -1,0 +1,5 @@
+(((fundamental-mode . mouse-set-point) . 2)
+((minibuffer-mode . save-buffers-kill-emacs) . 2)
+((fundamental-mode . mouse-drag-region) . 2)
+((fundamental-mode . iconify-frame) . 1)
+)

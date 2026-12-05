@@ -47,3 +47,12 @@ eshell/
 
 # keyfreq 的日/月归档：与 assets/keyfreq-log 一起纳入版本控制
 !/assets/keyfreq-days/*.log
+
+# ---------------------------------------------------------------------------
+# Qoder repowiki
+#
+# A generated reference wiki built from the sources. It restates code and types
+# that the compiler and the tests already assert, and regenerates wholesale,
+# so it is a local artifact like .workbuddy/ — kept on disk, never tracked.
+# ---------------------------------------------------------------------------
+.qoder/

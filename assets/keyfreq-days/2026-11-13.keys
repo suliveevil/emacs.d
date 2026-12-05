@@ -1,0 +1,5 @@
+(((fundamental-mode mouse-drag-region "<down-mouse-1>") . 2)
+((fundamental-mode mouse-set-point "<mouse-1>") . 1)
+((fundamental-mode newline "RET") . 1)
+((minibuffer-mode save-buffers-kill-emacs "<ns-power-off>") . 1)
+)

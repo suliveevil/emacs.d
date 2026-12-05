@@ -79,6 +79,17 @@ org-auto-tangle
 
 注意 ⚠️ =:tangle yes= 会将代码块导出到与 org 文件同名的代码文件中，如果要进行一份 org 文件对应多个目标文件，最好在 subtree 的 property 中设置 =:tangle /path/to/file=
 
+** 代码块的生效状态约定
+
+文件头的全局 =:header-args:= 带 =:tangle no=，只有「Emacs early-init」「Emacs init」
+两个 subtree 覆盖了目标文件。因此：
+
+- 写在这两节之外、或显式带 =:tangle no= 的块都不生效；它们看起来和正式配置完全一样。
+- 不生效的块按性质在所属标题上打 tag：=:DRAFT:=（实验 / 待启用）、=:NOTE:=（教学 / 摘录）、=:DEAD:=（弃用待删）。用 =C-c a m= 可一次列全。
+- 查「当前哪些块真的会生效、写进哪个文件、来自 Org 第几行」用 =M-x my/tangle-manifest=（定义见 init 节「配置自检」）。
+- 新增块默认不生效；想让它生效，必须放进正确的 subtree，或显式写 =:tangle (concat user-emacs-directory "init.el")=。
+- 标题带 =:CUSTOM_ID:= 时，=:comments link= 生成 =::#id= 回链（按 ID 锚定）；没带则生成 =::*标题=（按名字搜索）。同名标题会让后者跳错节，所以重名标题一律补 CUSTOM_ID。
+
 ** reference
 
 [[https://leanpub.com/lit-config/read#leanpub-auto-emacs-and-org-mode][Literate Configuration | Leanpub]]
@@ -88,6 +99,9 @@ org-auto-tangle
 :header-args: emacs-lisp :comments link :tangle (concat user-emacs-directory "early-init.el")
 :ID:       784F9397-6131-4F5B-B2BE-6A4C87A9C36E
 :END:
+
+本节加载契约：块按文档顺序线性写入 =early-init.el=，在 =init.el= 之前求值，此时包系统尚未初始化。因此不要 =require= 任何 elpa 包，只放不依赖第三方包的变量与 hook。需要跨节共享的变量用 =defvar= 声明，不要在 init 节重复 =setq= 覆盖。新增块默认继承本节 =:tangle=；确实不生效的块要显式写 =:tangle no=。
+
 ** File header
 
 #+begin_src emacs-lisp :comments no
@@ -104,23 +118,57 @@ org-auto-tangle
 *** Garbage Collection & file-name-handler
 
 #+begin_src emacs-lisp
-(let (
-      ;; (gc-cons-threshold most-positive-fixnum)
-      (file-name-handler-alist nil)
-      )
-  )
+;;; 启动期移除 file-name-handler-alist
+;; 为什么：启动期每个文件路径都要过一次 handler 匹配，129 个包与 lib/ 子模块下
+;;   这是一笔固定的常数开销；置 nil 后路径解析直达文件系统。
+;; 为什么这样恢复：命令行参数可能含 /ssh: 等远程路径，故在 command-line-1 期间
+;;   临时恢复；emacs-startup-hook 里用 append + delete-dups 合并而非覆盖，避免丢掉
+;;   启动期间由 TRAMP 新注册的 handler。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Performance: File-name-handler-alist」(L311–359)。
+(defvar my--old-file-name-handler-alist
+  (default-toplevel-value 'file-name-handler-alist))
+(set-default-toplevel-value 'file-name-handler-alist nil)
+
+(defun my--respect-file-handlers (fn args-left)
+  "命令行参数里可能含 /ssh: 等远程路径，此阶段临时恢复 handler."
+  (let ((file-name-handler-alist
+         (if args-left my--old-file-name-handler-alist
+           file-name-handler-alist)))
+    (funcall fn args-left)))
+(advice-add 'command-line-1 :around #'my--respect-file-handlers)
+
+(defun my--restore-file-name-handler-alist ()
+  "合并而非覆盖，保留启动期间由 tramp 等新增的 handler."
+  (advice-remove 'command-line-1 #'my--respect-file-handlers)
+  (set-default-toplevel-value
+   'file-name-handler-alist
+   (delete-dups (append file-name-handler-alist
+                        my--old-file-name-handler-alist))))
+(add-hook 'emacs-startup-hook #'my--restore-file-name-handler-alist 101)
 #+end_src
 
 #+begin_src emacs-lisp
+;;; Garbage collection
+;; 为什么：启动期抬高阈值，避免边加载边回收；恢复点放在 emacs-startup-hook 且
+;;   延迟 1 秒，是因为 after-init-hook 之后还有 emacs-startup-hook /
+;;   window-setup-hook，过早降阈值会把启动期垃圾一次收完并触发第二次 GC。
+;;   阈值取 32 MB 而非 10 MB：129 个包与 lib/ 子模块的长驻内存下，10 MB 会让
+;;   日常编辑的 GC 过于频繁。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Garbage collection」
+;;   (L36–77, L178–204)，32 MB 见 minimal-emacs-gc-cons-threshold (L68)。
 (setq gc-cons-threshold most-positive-fixnum) ; Don't collect garbage when init
-;; (setq gc-cons-threshold (* 500 1024 1024)) ; 500 MiB
-
-;; Restore/decrease GC after startup
-(add-hook 'after-init-hook
+(add-hook 'emacs-startup-hook
           (lambda ()
-            (setq gc-cons-threshold (* 10 1024 1024)) ; default 800000
-            (message "gc-cons-threshold restored to %S"
-                     gc-cons-threshold)))
+            (if noninteractive
+                (setq gc-cons-threshold (* 32 1024 1024))
+              (run-with-timer
+               1 nil
+               (lambda ()
+                 (setq gc-cons-threshold (* 32 1024 1024))
+                 (message "gc-cons-threshold restored to %S"
+                          gc-cons-threshold)))))
+          105)
 #+end_src
 
 #+begin_src emacs-lisp :tangle no
@@ -130,20 +178,82 @@ org-auto-tangle
 #+end_src
 
 #+begin_src emacs-lisp :tangle no
+;; 为什么不需要恢复：启动期只抬高 gc-cons-threshold，未改 gc-cons-percentage；
+;;   两者相互独立，不设恢复逻辑。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Garbage collection」
+;;   (L38–73) 同时备份了这两个变量，本配置只采用其中的阈值部分。
 (setq gc-cons-percentage 0.6)
 #+end_src
 
 *** load
 
 #+begin_src emacs-lisp
-;; (setq load-prefer-newer t)
-(setq load-prefer-newer noninteractive)
+;; 为什么：本配置由 Org auto-tangle 生成 .el，交互会话若优先加载 .elc，
+;;   tangle 产出新源文件后会吃到过期字节码。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Load pre-early-init.el」(L123)。
+(setq load-prefer-newer t)
 #+end_src
 
 *** native-compilation
 
 #+begin_src emacs-lisp
-(setq inhibit-automatic-native-compilation t)
+;; 为什么：本机构建带 native-comp（有 eln-cache），保持 JIT 默认开启可让新装的
+;;   包自动本地编译。Emacs 32.0.50 已移除 inhibit-automatic-native-compilation，
+;;   设置它只会产生一个无人读取的自由变量；若需禁用后台编译应设
+;;   native-comp-jit-compilation 为 nil。
+;; 依据：Emacs 32.0.50 本机实测（emacs -Q --batch 检查 boundp）。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Native compilation and Byte compilation」(L206–212)。
+#+end_src
+
+*** 启动期性能与默认值（参考 minimal-emacs.d）
+
+#+begin_src emacs-lisp
+;;; 双向文本与重绘
+;; 为什么：中文长行不需要双向文本重排，关掉 bidi 可省去每次重绘的段落扫描；
+;;   输入时跳过 fontify、不重绘非焦点窗口、保留字体缓存，都是压低敲键到显示的
+;;   延迟——这是 129 个包的配置里最容易被感知的一档。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el
+;;   「Performance: Miscellaneous options」(L255–302)；init.el
+;;   「Buffer management」(L145–160)、「Scrolling」(L380–425)、「Cursor」(L412–440)。
+(setq bidi-inhibit-bpa t
+      inhibit-compacting-font-caches t
+      redisplay-skip-fontification-on-input t
+      fast-but-imprecise-scrolling t
+      highlight-nonselected-windows nil)
+(setq-default bidi-display-reordering 'left-to-right
+              bidi-paragraph-direction 'left-to-right
+              cursor-in-non-selected-windows nil)
+#+end_src
+
+#+begin_src emacs-lisp
+;;; 启动杂项
+;; 为什么：auto-mode-case-fold 免去 auto-mode-alist 第二次大小写不敏感扫描；
+;;   ffap-machine-p-known 设 reject 避免把域名当主机去探测；收窄 VC 后端去掉
+;;   用不到的后端；关掉 frame 隐式重排与 X resources 读取，减少启动期无关工作。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L220–245)、
+;;   「Performance: Miscellaneous options」(L255–292)；init.el「VC」(L263–276)。
+(setq auto-mode-case-fold nil
+      process-adaptive-read-buffering nil
+      ffap-machine-p-known 'reject
+      frame-inhibit-implied-resize t
+      window-resize-pixelwise nil
+      inhibit-x-resources t
+      vc-handled-backends '(Git SVN Hg RCS))
+#+end_src
+
+#+begin_src emacs-lisp
+;;; 安全
+;; 为什么：让初始化期的下载也走证书校验，凭据只从加密的 ~/.authinfo.gpg 读取，
+;;   打开不可信文件时不执行 eval: 本地变量；与 custom-file 放在 var/ 避免 token
+;;   入库是同一套思路。
+;; tls-checktrust 在 Emacs 32 已移除，故不设置（本机 boundp 实测）。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Security」(L494–506)、
+;;   init.el「Misc」(L73–99)。
+(setq gnutls-verify-error t
+      gnutls-min-prime-bits 3072
+      auth-sources '("~/.authinfo.gpg")
+      enable-local-eval nil)
 #+end_src
 
 *** Profile
@@ -252,6 +362,9 @@ open -b org.gnu.Emacs --args -q --eval='(message "%s" (emacs-init-time))'
 #+end_src
 
 *** python
+:PROPERTIES:
+:CUSTOM_ID: early-python
+:END:
 
 #+begin_src emacs-lisp
 (setq python-shell-interpreter "python3")
@@ -280,8 +393,14 @@ open -b org.gnu.Emacs --args -q --eval='(message "%s" (emacs-init-time))'
 ;; 所以仍然 require + 用 with-demoted-errors 兜住，避免中断启动。
 (with-demoted-errors "warning-suppress config: %S"
   (require 'warnings)
-  (add-to-list 'warning-suppress-log-types '(files missing-lexbind-cookie)))
-;; (add-to-list 'warning-suppress-log-types '((defvaralias))) ; FIXME
+  (add-to-list 'warning-suppress-log-types '(files missing-lexbind-cookie))
+  ;; 为什么：第三方包常见「缺 lexical-binding cookie」「defvaralias」等良性警告，
+  ;;   用 add-to-list 而非 setq 是为了不覆盖别处已注册的类型。
+  ;; 参考：jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L232–245)。
+  (dolist (type '((defvaralias) (lexical-binding)))
+    (add-to-list 'warning-suppress-types type))
+  (add-to-list 'warning-inhibit-types '(files missing-lexbind-cookie))
+  (setq ad-redefinition-action 'accept))
 ;; error
 ;; }}}
 #+end_src
@@ -589,8 +708,14 @@ There are some packages have similar feature: combobulate
 #+end_src
 
 ** UI
+:PROPERTIES:
+:CUSTOM_ID: early-ui
+:END:
 
 *** frame
+:PROPERTIES:
+:CUSTOM_ID: early-frame
+:END:
 
 #+begin_src emacs-lisp :tangle no
 ;; https://emacs-china.org/t/emacs/22375/2
@@ -666,10 +791,18 @@ There are some packages have similar feature: combobulate
         ;; ("melpa-stable"        . "https://stable.melpa.org/packages/")
         ;; ("melpa-tsinghua"      . "http://mirrors.tuna.tsinghua.edu.cn/elpa/melpa/")
         ;; ("melpa-ustc"          . "http://mirrors.ustc.edu.cn/elpa/melpa/")
-        ;; ("nongnu"              . "https://elpa.nongnu.org/nongnu/")
+        ("nongnu"              . "https://elpa.nongnu.org/nongnu/")
         ;; ("nongnu-devel"        . "https://elpa.nongnu.org/devel/")
         ;; ("nongnu-ustc"         . "http://mirrors.ustc.edu.cn/elpa/nongnu/")
         ))
+
+;; 为什么：安装时优先 GNU/NonGNU 稳定源，减少装到 MELPA 快照的不稳定版本；
+;;   保留原有的 "elpa" key 是为了不影响 package-pinned-packages 之类的引用。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Package」(L508–536)。
+(setq package-archive-priorities
+      '(("elpa"   . 99)
+        ("nongnu" . 80)
+        ("melpa"  . 70)))
 ;; (setq package-archive-priorities
 ;; '(
 ;;         ("elpa"                       . 22)
@@ -770,12 +903,18 @@ There are some packages have similar feature: combobulate
 #+end_src
 
 ** File End
+:PROPERTIES:
+:CUSTOM_ID: early-file-end
+:END:
 
 #+begin_src emacs-lisp
 ;;; early-init.el ends here
 #+end_src
 
 ** misc
+:PROPERTIES:
+:CUSTOM_ID: early-misc
+:END:
 
 [[https://emacs-china.org/t/emacs-q-emacs/18380][速度突破裸配置／emacs -Q 的极限：emacs 启动时间只够你眨眼？ - Emacs China]]
 
@@ -785,6 +924,8 @@ There are some packages have similar feature: combobulate
 :ID:       626185F6-9D67-485E-92D6-99E85ADD762A
 :END:
 
+本节加载契约：块按文档顺序线性写入 =init.el=，求值发生在 =early-init.el= 之后。文档顺序即求值顺序，拖动章节会改变生成物顺序，重排前须确认没有前后依赖；真正互相依赖的块用 =#+name:= 加 =:noweb yes= 显式引用，不要靠「刚好排在前面」。=package.org= 的产物 =site-lisp/my-package.el= 在文末「Emacs 插件配置」节才 =require=，也就是本节全部求值完之后才生效。
+
 ** File Header
 
 #+begin_src emacs-lisp :comments no
@@ -793,6 +934,38 @@ There are some packages have similar feature: combobulate
 ;;; init.el
 
 ;; Date: 2023-02-08T23:45:08+0800
+#+end_src
+
+** 配置自检：tangle 生效清单
+
+只定义函数，启动时无任何副作用。在 =readme.org= 的 buffer 里 =M-x my/tangle-manifest= 调用。
+
+#+begin_src emacs-lisp
+(defun my/tangle-manifest ()
+  "列出当前 Org 文件里所有会 tangle 的代码块.
+输出三列：目标文件 / 块名 / Org 源行号，结果写入 *tangle manifest*.
+在 readme.org 的 buffer 中调用。"
+  (interactive)
+  (require 'ob-tangle)
+  (unless (derived-mode-p 'org-mode)
+    (user-error "请在 readme.org 的 Org buffer 中调用"))
+  (let ((rows nil))
+    (dolist (entry (org-babel-tangle-collect-blocks))
+      (dolist (block (cdr entry))
+        (push (list (file-name-nondirectory (car entry))
+                    (or (nth 4 block) "-")
+                    (number-to-string (nth 1 block)))
+              rows)))
+    (with-current-buffer (get-buffer-create "*tangle manifest*")
+      (erase-buffer)
+      (org-mode)
+      (insert "| 目标 | 块名 | Org 行 |\n|---\n")
+      (dolist (row (nreverse rows))
+        (insert (format "| %s | %s | %s |\n"
+                        (nth 0 row) (nth 1 row) (nth 2 row))))
+      (org-table-align)
+      (goto-char (point-min))
+      (display-buffer (current-buffer)))))
 #+end_src
 
 ** backyard
@@ -924,9 +1097,14 @@ Consider only documented, non-obsolete functions."
 ;;
 (package-initialize) ;; pair with (setq package-enable-at-startup nil) ;; early-init
 ;;
-;; 防止反复调用 package-refresh-contents 影响加载速度
-(when (not package-archive-contents)
-  (package-refresh-contents))
+;; 为什么：缓存缺失时同步刷新会静默卡在 MELPA 请求上；交互会话先确认并设 10 秒
+;;   超时，无人值守（noninteractive）时直接跳过，避免启动被提示阻塞。
+;; 依据：本机既有配置（仅在缓存缺失时刷新的约定）与国内网络下 MELPA 同步请求
+;;   可能长时间无响应的实际环境；此为针对本机的调整，非上游配置。
+(when (and (not package-archive-contents)
+           (not noninteractive))
+  (when (y-or-n-p-with-timeout "包索引缓存缺失，现在刷新 package archives？" 10 nil)
+    (package-refresh-contents)))
 ;;
 ;; https://emacs-china.org/t/topic/2671/13
 ;; 把刷新的代码放到对包检查的代码里，避免不缺包的情况下联网查询的操作。
@@ -939,9 +1117,17 @@ Consider only documented, non-obsolete functions."
 ;; }}}
 #+end_src
 
-*** package list                                                      :FIXME:
+*** package list
+
+包列表的展示设置，以及一份留作核对的手工清单。已选包由 =package.el= 在安装时写入
+=package-selected-packages=，下面那份清单 =:tangle no=，不参与加载，仅用于回顾
+装过哪些包、哪些曾被临时禁用。
 
 #+begin_src emacs-lisp
+;; 为什么：list-packages 默认在包名后拼版本号，关掉后列表更紧凑；已选包清单
+;;   交给 package.el 自动维护，不在这里手工同步。
+;; 依据：本机既有配置（package-selected-packages 由 package-install 自动写入）；
+;;   下方 :tangle no 块是同一份清单的人工副本。非上游配置。
 (setq package-list-unversioned t)
 #+end_src
 
@@ -1070,27 +1256,28 @@ Consider only documented, non-obsolete functions."
            for req-names = (cl-loop for it in (package-desc-reqs desc)
                                     collect (car it))
            collect (cons pkg req-names)))
-;; (setq info (get-pkg-reqs-alist))
-
-(setq info (my/emacs-package-dependency))
-
-;; (with-temp-file "/tmp/g.dot"
-(with-temp-file (expand-file-name
-                 "assets/emacs-package-dependency.dot"
-                 (concat user-emacs-directory)
-                 )
-  (insert "digraph G {")
-  (insert (mapconcat #'identity
-                     (cl-loop for pkg-reqs in info
-                              for pkg = (car pkg-reqs)
-                              for reqs = (cdr pkg-reqs)
-                              nconcing (cl-loop for req in reqs
-                                                collect
-                                                (format
-                                                 "\"%s\" -> \"%s\";\n"
-                                                 pkg
-                                                 req)))))
-  (insert "}"))
+;; 为什么：依赖图只是诊断产物，不应占用启动路径；写成交互式函数后，遍历
+;;   package-alist 与写 dot 文件只在显式调用时发生。
+;; 依据：本机既有配置（assets/emacs-package-dependency.dot 的诊断需求），
+;;   非上游配置。
+(defun my/emacs-package-dependency-dot ()
+  "生成包依赖图到 assets/emacs-package-dependency.dot."
+  (interactive)
+  (let ((info (my/emacs-package-dependency)))
+    (with-temp-file (expand-file-name
+                     "assets/emacs-package-dependency.dot"
+                     user-emacs-directory)
+      (insert "digraph G {")
+      (insert (mapconcat #'identity
+                         (cl-loop for pkg-reqs in info
+                                  for pkg = (car pkg-reqs)
+                                  for reqs = (cdr pkg-reqs)
+                                  nconcing (cl-loop for req in reqs
+                                                    collect
+                                                    (format
+                                                     "\"%s\" -> \"%s\";\n"
+                                                     pkg req)))))
+      (insert "}"))))
 ;; }}}
 #+end_src
 
@@ -1105,9 +1292,12 @@ Consider only documented, non-obsolete functions."
 ;; 该全局开关会让**第三方文件**里的 (use-package ...) 在宏展开期就去 package-install，
 ;; 例如 shrface/config.el 里的 (use-package anki ...) 会因 anki 不存在而硬报错。
 ;; 需要自动安装的 stanza 一律显式写 :ensure t。
-(setq use-package-verbose t)
+;; 为什么：use-package 的逐包计时与统计只在排错时有用，常开会给 63 个声明
+;;   逐个记日志；绑到 init-file-debug 后仅 --debug-init 时启用。
+;; 参考：jamescherti/minimal-emacs.d · early-init.el「Package」(L516)。
+(setq use-package-verbose init-file-debug)
 (setq use-package-enable-imenu-support t)
-(setq use-package-compute-statistics t)
+(setq use-package-compute-statistics nil)
 (setq use-package-expand-minimally t)
 
 ;; (unless (package-installed-p 'use-package)
@@ -2190,9 +2380,131 @@ so-long
 #+begin_src emacs-lisp
 ;; chunk
 ;; {{{
-;; Increase how much is read from processes in a single chunk (default is 4kb)
-(setq read-process-output-max #x10000) ;; 64kb
+;; 为什么：进程单次读取默认只有 4 KB，eglot / lsp-bridge 的补全列表、诊断这类
+;;   大 JSON-RPC 响应会被切成几十块；从 1 MB 提到 4 MB 可一次读完更大的响应，
+;;   代价是单次读取多占一点内存。
+;; 参考：purcell/emacs.d · init.el「Process performance tuning」(L31)；
+;;   初版 1 MB 见 jamescherti/minimal-emacs.d · early-init.el「Miscellaneous」(L226)。
+(setq read-process-output-max (* 4 1024 1024))
+
+;; 为什么：启动耗时与 GC 次数只在 *Messages* 留一行，便于对比改动前后；本机未
+;;   启用 desktop，故不照抄上游的 desktop-globals-to-save 变量清单。
+;; 参考：purcell/emacs.d · lisp/init-sessions.el (L33–62)、
+;;   redguardtoo/emacs.d · init.el (L164–169)。
+(add-hook 'after-init-hook
+          (lambda ()
+            (message "启动耗时 %.3fs · GC %d 次"
+                     (- (float-time after-init-time) (float-time before-init-time))
+                     gcs-done)))
 ;; }}}
+#+end_src
+
+*** 文件与编辑默认值（参考 minimal-emacs.d）
+
+#+begin_src emacs-lisp
+;;; 文件与编辑默认值
+;; 为什么：少弹同类文件 / 大文件警告，M-x 补全过滤掉不适用的命令，同名 buffer
+;;   显示更明确的路径，搜索高亮零延迟；sentence-end-double-space nil 贴合中文
+;;   句号习惯，require-final-newline 保证保存时补末尾换行。
+;; 注意：Emacs 32 已移除 help-enable-completion-autoload 与
+;;   help-enable-symbol-autoload，故只设 help-enable-autoload；关掉自动加载与
+;;   额外的文件遍历可少做无关工作。
+;; 参考：jamescherti/minimal-emacs.d · init.el「Files」(L184–209)、
+;;   「Text editing, indent, font, and formatting」(L427–503)、
+;;   「Help」(L560–573)、「Misc」(L73–102)。
+(require 'uniquify)
+(setq find-file-suppress-same-file-warnings t
+      large-file-warning-threshold (* 100 1024 1024)
+      kill-do-not-save-duplicates t
+      uniquify-buffer-name-style 'forward
+      ;; 为什么：同名 buffer 用「 • 」分隔更易读，kill 后立即重排、星号临时
+      ;;   buffer 不参与区分；关文件对话框避免 macOS 弹原生面板；fringe 标出
+      ;;   buffer 末尾空行；font-lock 不再延迟以让高亮即时可见。
+      ;; 参考：purcell/emacs.d · lisp/init-uniquify.el (L8–11)、
+      ;;   lisp/init-gui-frames.el (L19–21)、init.el (L31–32)；
+      ;;   redguardtoo/emacs.d · lisp/init-essential.el (L151–157, L162–166)。
+      uniquify-separator " • "
+      uniquify-after-kill-buffer-p t
+      uniquify-ignore-buffers-re "^\\*"
+      use-file-dialog nil
+      indicate-empty-lines t
+      jit-lock-defer-time 0
+      lazy-highlight-initial-delay 0
+      truncate-string-ellipsis "..."
+      require-final-newline t
+      sentence-end-double-space nil
+      read-extended-command-predicate #'command-completion-default-include-p
+      help-enable-autoload nil
+      find-library-include-other-files nil)
+#+end_src
+
+#+begin_src emacs-lisp
+;;; Minibuffer、窗口与 VC
+;; 为什么：minibuffer 只增不减避免跳高，宽屏下优先左右分屏，show-paren 零延迟且
+;;   点在括号内也高亮，git diff 用 histogram 算法更快。
+;; 参考：jamescherti/minimal-emacs.d · init.el「Minibuffer」(L104–112)、
+;;   「Frames and windows」(L369–377)、「Show-paren」(L138–144)、
+;;   「Auto revert」(L340–347)、「VC」(L263–276)。
+(setq resize-mini-windows 'grow-only
+      max-mini-window-height 0.33
+      split-width-threshold 170
+      split-height-threshold nil
+      ;; 为什么：分屏时按内容比例分配尺寸更均衡；光标闪烁节奏放缓；编译输出
+      ;;   自动滚动；grep 命中强制高亮（Emacs 32 默认是 auto-detect）。
+      ;; 参考：purcell/emacs.d · lisp/init-windows.el (L117)、
+      ;;   lisp/init-editing-utils.el (L17)、init-compile.el (L5)、init-grep.el (L5)。
+      window-combination-resize t
+      blink-cursor-interval 0.4
+      compilation-scroll-output t
+      grep-highlight-matches t
+      window-divider-default-places t
+      show-paren-delay 0.1
+      show-paren-when-point-inside-paren t
+      prettify-symbols-unprettify-at-point 'right-edge
+      global-auto-revert-non-file-buffers t
+      vc-git-diff-switches '("--histogram"))
+
+;; 为什么：触控板横向滑动会触发 <wheel-left/right> 乱滚，禁用横向滚轮及其
+;;   double/triple 变体即可；Emacs 32 的 mouse-wheel-scroll-amount 默认值已含
+;;   meta/control 的文字缩放绑定，故不照抄 purcell 的旧三件套覆盖掉它们。
+;; 参考：purcell/emacs.d · lisp/init-osx-keys.el (L9–14)；
+;;   取值差异见本机 Emacs 32.0.50 实测（默认含 text-scale 分支）。
+(dolist (multiple '("" "double-" "triple-"))
+  (dolist (direction '("right" "left"))
+    (global-set-key (kbd (concat "<" multiple "wheel-" direction ">")) #'ignore)))
+#+end_src
+
+*** Emacs 31 / 32 新增默认值（参考 GNU NEWS）
+
+#+begin_src emacs-lisp
+;;; 替换与删除的即时反馈
+;; 为什么：query-replace 输入替换文本时实时预览，\1 这类反向引用展开成什么
+;;   一眼可见，不必提交后再撤销；没有活动区域时 C-w 按词删除，不再报
+;;   「mark is not active」；delete-pair 删括号后留下 mark，C-x C-x 可回看范围。
+;; 注意：query-replace-show-preview 用本机实测合法的 'both。远端 master 已把
+;;   符号改名为 replace-preview-both / replace-preview-only-replacement，本机
+;;   32.0.50 的 defcustom :type 仍只认 'replacement-only / 'both / 函数，
+;;   照远端文档抄会静默失效。\, 与 \# 替换不参与预览。
+;; 参考：GNU Emacs 32.1 · etc/NEWS「Editing Changes in Emacs 32.1」
+;;   （query-replace-show-preview）；GNU Emacs 31.1 · etc/NEWS.31
+;;   「Editing Changes in Emacs 31.1」（kill-region-dwim / delete-pair-push-mark）。
+;; 依据：本机 Emacs 32.0.50 实测三个变量的 defcustom :type 与默认值。
+(setq query-replace-show-preview 'both
+      kill-region-dwim 'emacs-word
+      delete-pair-push-mark t)
+#+end_src
+
+#+begin_src emacs-lisp
+;;; 注释标题也能当大纲
+;; 为什么：本配置的 .el 与 .org 里有大量 ;;; * 与 ;; {{{ 风格的注释标题；
+;;   开启后 outline-minor-mode 会把它们识别为分级标题，可直接折叠与跳转。
+;; 注意：outline-use-comment-regexp 在 -Q 下未绑定，必须等 outline 加载后再设。
+;;   实测 setopt 与 setq 对未定义变量都不会报错，只会造出无人读取的自由变量，
+;;   所以用 with-eval-after-load 而不是顶层 setq。
+;; 参考：GNU Emacs 32.1 · etc/NEWS「Outline mode」
+;;   （outline-use-comment-regexp / outline-comment-regexp）。
+(with-eval-after-load 'outline
+  (setq outline-use-comment-regexp t))
 #+end_src
 
 *** symlink
@@ -2258,6 +2570,31 @@ so-long
       kept-old-versions 6 ; oldest versions to keep when a new numbered backup is made (default: 2)
       kept-new-versions 9 ; newest versions to keep when a new numbered backup is made (default: 2)
       )
+;; 为什么：图片 / 压缩包 / 字体这类二进制文件每次保存都留一份版本化备份很浪费；
+;;   VC 管理的文件已有版本历史，不需要 Emacs 再备份一份。
+;; 参考：redguardtoo/emacs.d · lisp/init-essential.el (L120–138)。
+(require 'rx)
+(defun my/binary-file-name-p (file)
+  "按扩展名粗判二进制文件，用于跳过备份。"
+  (string-match-p
+   (rx "." (or "png" "jpg" "jpeg" "gif" "webp" "avif" "pdf" "zip" "gz"
+               "bz2" "xz" "tar" "7z" "rar" "mp3" "mp4" "mov" "wav"
+               "woff" "woff2" "ttf" "otf" "exe" "dll" "so" "dylib"
+               "class" "o" "a" "sqlite" "db" "parquet" "pyc" "elc") eos)
+   (downcase (file-name-nondirectory file))))
+(setq backup-enable-predicate
+      (lambda (file)
+        (and (normal-backup-enable-predicate file)
+             (not (my/binary-file-name-p file))))
+      vc-make-backup-files nil)
+
+;; 为什么：远程文件的备份不该落到本地 temporary-file-directory；按 TRAMP 手册
+;;   的约定让它们留在远端原目录。Emacs 32 的 tramp-chunksize 文档明确说设为非 nil
+;;   反而降低性能、仅在报错提示时才需要，故不照抄上游的 8192。
+;; 参考：redguardtoo/emacs.d · lisp/init-essential.el (L141–146)；
+;;   GNU TRAMP Manual「Auto-save and Backup」；本机 Emacs 32.0.50 变量文档实测。
+(with-eval-after-load 'tramp
+  (push (cons tramp-file-name-regexp nil) backup-directory-alist))
 ;; }}}
 #+end_src
 
@@ -2690,13 +3027,19 @@ project."
   )
 #+end_src
 
-** minibuffer                                                         :FIXME:
+** minibuffer
 
-[[https://emacs-china.org/t/ctrl-meta/18076][解决 Ctrl 和 Meta 按键的方案之一 - Emacs China]]
+这一节把 minibuffer 的命令入口与历史 / 补全导航收成一套键位：=M-SPC= 打开命令，
+=H-j/H-k= 与 =C-n/C-p= 在历史与补全候选间移动。
+
+参考：[[https://emacs-china.org/t/ctrl-meta/18076][解决 Ctrl 和 Meta 按键的方案之一 - Emacs China]]（=H-= 键位方案的出处）。
 
 *** mibuffer
 
 #+begin_src emacs-lisp
+;; 为什么：M-SPC 原本绑定 cycle-spacing，改绑 execute-extended-command 后，
+;;   命令入口与下面 H- / C- 两组历史与补全导航键形成一致的操作路径。
+;; 参考：https://emacs-china.org/t/ctrl-meta/18076 （Ctrl / Meta 按键方案）。
 (use-package minibuffer
   :ensure nil
   :defer t
@@ -2743,10 +3086,18 @@ project."
 ;; completion style, fido-mode override completion-styles
 (setq completion-styles '(basic substring initials partial-completion flex))
 (setq completion-cycle-threshold 15)
-(setq completions-format 'vertical) ; one-column
+;; 为什么：*Completions* 的显示参数统一定义在本生效块。package.org 里另有
+;;   一份同名设置，但那一块是不生成代码的归档块，从未生效；两处各留一套值
+;;   只会让人误判哪个生效，故以本块为唯一来源。取值让候选单列对齐、帮助
+;;   按需出现、上限 20 行并显示详细注解，与 vertico 的候选展示保持一致。
+;; 参考：redguardtoo/emacs.d · lisp/init-completing-read.el (L66–69)；
+;;   purcell/emacs.d · lisp/init-minibuffer.el；取值合法性见本机 Emacs 32.0.50
+;;   的 custom-type 实测（one-column / visible 均为合法选项）。
+(setq completions-format 'one-column
+      completions-max-height 20
+      completion-auto-help 'visible
+      completions-detailed t)
 ;; (setq completions-header-format nil)
-(setq completions-max-height 18)
-(setq completion-auto-help 'always)
 (setq completion-auto-select 'second-tab)
 (setq enable-recursive-minibuffers t)
 ;; }}}
@@ -2984,6 +3335,9 @@ alias ets="emacs --debug-init --no-init-file --no-splash --background-color whit
 #+end_src
 
 *** imenu
+:PROPERTIES:
+:CUSTOM_ID: code-imenu
+:END:
 *** ebrowse
 
 *** ctags/gtags
@@ -3029,7 +3383,9 @@ alias ets="emacs --debug-init --no-init-file --no-splash --background-color whit
   (eglot-autoshutdown t)
   (eglot-extend-to-xref t)
   :config
-  (setq read-process-output-max (* 1024 1024))
+  ;; 为什么：read-process-output-max 已在全局设为 1 MB，此处不必重复；
+  ;;   eglot-events-buffer-size 设 0 关闭事件缓冲，避免 LSP 会话累积大日志。
+  ;; 参考：jamescherti/minimal-emacs.d · init.el「Eglot」(L575–602)。
   (setq eglot-events-buffer-size 0)
   (add-to-list 'eglot-ignored-server-capabilities :documentHighlightProvider)
   ;; (add-to-list 'eglot-server-programs '(rust-mode . ("rust-analyzer")))
@@ -3037,6 +3393,22 @@ alias ets="emacs --debug-init --no-init-file --no-splash --background-color whit
 #+end_src
 
 *** tree-sitter: treesit
+
+#+begin_src emacs-lisp
+;;; Tree-sitter grammar 的按需安装
+;; 为什么：本机 ~/.emacs.d/tree-sitter/ 缺 go grammar（实测
+;;   treesit-language-available-p 'go 为 nil，只有 gomod）。31.1 起核心内置了
+;;   各语言的 grammar 源，treesit-auto-install-grammar 默认就是 'ask，打开需要
+;;   该语言的 mode 时 Emacs 会询问是否下载编译，不必再手工登记仓库与 commit。
+;; 因此这里刻意不设置该变量：本机默认值已经是 'ask，写一行幂等的 setq 只会
+;;   制造「配置控制了这个行为」的错觉。需要补装时用
+;;   M-x treesit-install-language-grammar。
+;; 取舍：不设 'always。自动安装仍需联网与 C 编译器，放在启动期会拖慢启动；
+;;   多机共享 ~/.emacs.d 时不同架构编出的 .so 会互相覆盖。
+;; 参考：GNU Emacs 31.1 · etc/NEWS.31「Changes in Emacs 31.1」
+;;   （treesit-auto-install-grammar / treesit-enabled-modes）。
+;; 依据：本机 Emacs 32.0.50 实测，加载 treesit 后该选项存在且默认值为 'ask。
+#+end_src
 
 #+begin_src emacs-lisp
 ;; tree-sitter
@@ -3106,8 +3478,16 @@ alias ets="emacs --debug-init --no-init-file --no-splash --background-color whit
           (ruby-mode       . ruby-ts-mode)
           (sh-mode         . bash-ts-mode)
           (typescript-mode . typescript-ts-mode)
-          ;; (c++-mode        . c++-ts-mode) ; FIXME
-          ;; (go-mode         . go-ts-mode) ; FIXME
+          ;; 为什么：以下两项未纳入重映射清单。
+          ;;   go  —— 本机未装 go grammar，只有 gomod；缺的 grammar 由本节开头
+          ;;          说明的按需安装机制补齐，不在清单里硬写。
+          ;;   c++ —— cpp grammar 已装、c++-ts-mode 可用，但保留与 go 一致的
+          ;;          未启用状态，需要时把这一行加回 alist 即可。
+          ;; 依据：本机 Emacs 32.0.50 实测（require c-ts-mode / go-ts-mode 后调用
+          ;;   treesit-language-available-p：cpp 为 t、go 为 nil），并核对
+          ;;   ~/.emacs.d/tree-sitter/ 目录。此为本机环境判断，非上游配置。
+          ;; (c++-mode        . c++-ts-mode)
+          ;; (go-mode         . go-ts-mode)
           )
         )
   )
@@ -3130,8 +3510,10 @@ alias ets="emacs --debug-init --no-init-file --no-splash --background-color whit
 ;;            (ruby-mode       . ruby-ts-mode)
 ;;            (sh-mode         . bash-ts-mode)
 ;;            (typescript-mode . typescript-ts-mode)
-;;            ;; (c++-mode        . c++-ts-mode) ; FIXME
-;;            ;; (go-mode         . go-ts-mode) ; FIXME
+;;            ;; 为什么未纳入：go grammar 未安装（本机仅有 gomod），c++ 保留
+;;            ;;   为同样的待启用项；实测依据见上方生效清单的说明。
+;;            ;; (c++-mode        . c++-ts-mode)
+;;            ;; (go-mode         . go-ts-mode)
 ;;            ))
 ;;   (add-to-list 'major-mode-remap-alist mode)
 ;;   )
@@ -4059,6 +4441,9 @@ point reaches the beginning or end of the buffer, stop there."
 #+end_src
 
 *** imenu
+:PROPERTIES:
+:CUSTOM_ID: outline-imenu
+:END:
 
 #+begin_src emacs-lisp
 (use-package imenu
@@ -4091,6 +4476,9 @@ point reaches the beginning or end of the buffer, stop there."
 #+end_src
 
 *** narrow
+:PROPERTIES:
+:CUSTOM_ID: outline-narrow
+:END:
 
 #+begin_src emacs-lisp
 (use-package emacs
@@ -4177,7 +4565,6 @@ locate
   :ensure nil
   :bind
   (
-   ("C-x s" . eshell)
    ;; :map eshell-mode-map
    ;; (
    ;;("C-l" . eshell-clear)
@@ -4260,6 +4647,9 @@ locate
 #+end_src
 
 *** python
+:PROPERTIES:
+:CUSTOM_ID: init-python
+:END:
 
 #+begin_src emacs-lisp
 (use-package python
@@ -4275,6 +4665,9 @@ locate
 #+end_src
 
 ** frame
+:PROPERTIES:
+:CUSTOM_ID: init-frame
+:END:
 
 frameset
 
@@ -4434,6 +4827,9 @@ i.e. change right window to bottom, or change bottom window to right."
 #+end_src
 
 ** UI
+:PROPERTIES:
+:CUSTOM_ID: init-ui
+:END:
 
 *** tab-bar
 
@@ -5128,6 +5524,9 @@ Version 2016-10-15"
   ;; (setq org-fold-core-style "overlays")
   ;; (setq org-startup-indented t)
   (setq org-image-actual-width nil)
+  ;; Shift+方向键选区：非特殊上下文（标题/时间戳/列表项/属性行/表格）可用，
+  ;; 特殊上下文仍由 org 的 S-<left>/S-<right> 等键位接管；想全局生效改 'always
+  (setq org-support-shift-select t)
   (add-to-list 'auto-mode-alist
                '("\\.\\(org\\|org_archive\\|txt\\)$" . org-mode))
   (add-to-list 'org-file-apps '("\\.odp" . "open %s"))
@@ -5153,6 +5552,9 @@ all open tasks in current Org buffer
 #+end_src
 
 *** UI
+:PROPERTIES:
+:CUSTOM_ID: org-ui
+:END:
 
 #+begin_src emacs-lisp
 ;; (setq org-hide-leading-stars t) ; Omit headline-asterisks except the last one
@@ -5160,7 +5562,11 @@ all open tasks in current Org buffer
 (setq org-fontify-todo-headline nil)
 (setq org-fontify-done-headline nil)
 
-;; org-mode Face for org-id links.                                      ; FIXME
+;; 为什么：org-id 链接的自定义 face 整段未启用，当前沿用 org-link 的默认外观；
+;;   下面这段 defface 与 org-link-set-parameters 留作备用方案，需要时再解注释。
+;; 依据：org-link-set-parameters 由 ol.el 提供，本机 -Q 实测未加载（fbound 为
+;;   nil），所以原实现用 with-eval-after-load 'ol 保证加载顺序。
+;; 参考：Emacs 自带 ol.el（org-link-set-parameters）与 org-faces（org-link face）。
 ;; (defface my-org-id-link
 ;;   '((t
 ;;      :inherit org-link
@@ -5190,6 +5596,9 @@ all open tasks in current Org buffer
 #+end_src
 
 *** narrow
+:PROPERTIES:
+:CUSTOM_ID: org-narrow
+:END:
 
 光标位置：在代码块内 (org-in-src-block-p)，在代码块外
 当前状态：org-mode, org-src-mode (org-src-mode)
@@ -5491,7 +5900,14 @@ org-babel-detangle
 
 *** URL
 
-**** URL Title                                                        :FIXME:
+**** URL Title
+
+从网页抓取 =<title>= 生成链接描述的备用工具，当前不参与 tangle。
+
+为什么：=url-retrieve-synchronously= 会同步阻塞 Emacs，且 charset 解析依赖具体
+网页，不适合作为默认配置；docstring 里保留了对原始实现编码处理方式的修正说明。
+
+参考：[[http://www.opensubscriber.com/message/help-gnu-emacs@gnu.org/14332449.html][help-gnu-emacs 邮件列表：retrieve title of web page]]（函数出处）。
 
 #+begin_src emacs-lisp :tangle no
 (defun my/org-get-url-page-title (url)
@@ -5515,7 +5931,14 @@ from: http://www.opensubscriber.com/message/help-gnu-emacs@gnu.org/14332449.html
   )
 #+end_src
 
-**** Linkify                                                          :FIXME:
+**** Linkify
+
+把光标处的 URL 或选中文本转成 Org 链接的备用工具，当前不参与 tangle。
+
+为什么：这是摘录来的交互命令，需要时手动取用；不设为默认加载，避免引入额外的
+键位与依赖。docstring 里保留了原始实现的示例与改写说明。
+
+参考：[[http://ergoemacs.org/emacs/elisp_html-linkify.html][ErgoEmacs: Emacs Lisp html-linkify]]（代码改写自该实现）。
 
 #+begin_src emacs-lisp :tangle no
 (defun my/org-url-linkify ()
@@ -5798,7 +6221,12 @@ https://pank.eu/blog/pretty-babel-src-blocks.html
  'org-babel-load-languages
  '(
    (awk         .       t)
-   ;; (c           .       t) ; FIXME
+   ;; 为什么：C / C++ 的 babel 后端由 ob-C 提供，本机未加载（实测
+   ;;   (featurep 'ob-C) 为 nil、org-babel-execute:C 未定义）；这份语言清单
+   ;;   整体是 :tangle no 的备用副本，C 项也相应留在外面。
+   ;; 依据：本机 Emacs 32.0.50 实测；需要 C 语言求值时先 require ob-C，
+   ;;   并把本块改为生效块。非上游配置。
+   ;; (c           .       t)
    (calc        .       t)
    (comint      .       t)
    (css         .       t)
@@ -6275,6 +6703,9 @@ run-with-timer
 #+end_src
 
 ** File End
+:PROPERTIES:
+:CUSTOM_ID: init-file-end
+:END:
 
 #+begin_src emacs-lisp
 ;;; init.el ends here.
@@ -6301,6 +6732,8 @@ proced
 :header-args: emacs-lisp :comments link :tangle no
 :ID:       9C575875-3714-4FFE-922A-5FF8A5B0B069
 :END:
+
+本节加载契约：本节默认 =:tangle no=，只有下面这一个块显式写入 =init.el=，且位置在全文最后。它把 =package.org= 的产物 =site-lisp/my-package.el= 加入 =load-path= 并 =require=，因此插件配置在所有 init 块求值完之后才生效。本节标题指的是「加载插件配置的开关」，不是插件配置本身；真正的插件声明在 =package.org=。
 
 [[file:package.org][package config]]
 
@@ -6343,6 +6776,7 @@ proced
 
 * misc
 :PROPERTIES:
+:CUSTOM_ID: top-misc
 :header-args: emacs-lisp :comments link :tangle no
 :ID:       02DBD4C3-BA7E-40A5-9646-30AEC26F2BA6
 :END:
@@ -6384,3 +6818,22 @@ org-ql
 https://whhone.com/emacs-config/#taking-note-with-org-roam
 
 [[https://hadi.timachi.com/project/9/GNU_Emacs_3D_logo][Hadi Timachi's personal website | Projects | GNU/Emacs 3D logo]]
+
+* 实验室 / 归档
+:PROPERTIES:
+:CUSTOM_ID: lab-archive
+:header-args: emacs-lisp :comments link :tangle no
+:END:
+
+存放不参与 tangle 的探索性内容：实验代码、教学示例、备用配置、已弃用方案。
+
+约定：
+
+- 新写的 =:tangle no= 块按性质打 tag：=:DRAFT:=（待启用）、=:NOTE:=（教学 / 摘录）、=:DEAD:=（弃用待删）。完整说明见「使用 Org 管理 Emacs 配置 > 代码块的生效状态约定」。
+- 从配置区搬来的块保持原样，在块上方注明原所属标题与搬动日期，便于回溯。
+- 归档区整体默认 =:tangle no=；这里的块不进生成物，所以搬入搬出不会改变 =init.el= / =early-init.el= 的线性顺序，是零风险整理。
+- 搬动前先确认该块确为 =:tangle no=；生效块一律不搬。
+- 查当前生效清单用 =M-x my/tangle-manifest=。
+
+把归档区与配置区分开，是为了让配置区里看到的每一块都是参与 tangle 的活代码；
+内容性质由上面的 tag 约定区分，而不是靠记住哪几块没生效。
