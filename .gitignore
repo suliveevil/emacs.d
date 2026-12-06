@@ -19,6 +19,8 @@
 /org-roam.db
 /org-persist
 /assets/uptime.org
+# mode 级键位审计：脚本可重跑，报告属生成物
+/assets/keymap-audit/
 
 # ── 包管理器：可由 package-selected-packages 重建 ────
 /elpa/
