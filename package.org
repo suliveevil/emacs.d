@@ -519,6 +519,28 @@ variables such as `exec-path'."
 ;; }}}
 #+end_src
 
+上面那块是 :tangle no 的实验稿，没有生效。下面这块只开"光标颜色跟随输入法"：
+
+#+begin_src emacs-lisp
+;; sis 的光标颜色：英文输入粉紫、中文输入橙色，扫一眼就知道当前是哪种输入状态。
+;;
+;; 只开 cursor-color 模式，不开 respect/context/inline——那几个会接管
+;; C-x / C-c 前缀，行为变化太大；光标色模式本身不动键位。
+;;
+;; 前提是能读到输入法状态：打过 ns-mac-input-source 补丁后 Emacs 自带
+;; mac-input-source，否则要装 macism。两样都没有时整段跳过，不影响启动。
+(when (or (fboundp 'mac-input-source) (executable-find "macism"))
+  (use-package sis
+    :ensure nil
+    :config
+    (sis-ism-lazyman-config
+     "com.apple.keylayout.ABC"
+     "com.apple.inputmethod.SCIM.ITABC")
+    (setq sis-default-cursor-color "#cf7fa7" ; 英文
+          sis-other-cursor-color "orange")   ; 中文
+    (sis-global-cursor-color-mode t)))
+#+end_src
+
 * Emacs Lisp
 :PROPERTIES:
 :header-args: emacs-lisp :comments link :tangle (concat user-emacs-directory "/site-lisp/my-package.el")
@@ -787,17 +809,10 @@ Track Emacs commands frequency
                  "var/keyfreq-log.lock"
                  (concat user-emacs-directory)))
 
-  (setq keyfreq-excluded-commands
-        '(
-          mwheel-scroll
-          org-self-insert-command
-          self-insert-command
-          ))
-
-  ;; (setq keyfreq-excluded-regexp
-  ;;       '(
-  ;;         "^w3m-"
-  ;;        ))
+  ;; 不做静态排除：所有命令都计数，排除改由报告页面
+  ;; （keyfreq-html-v2 的 Exclude 勾选列表）临时过滤热力图
+  (setq keyfreq-excluded-commands nil)
+  (setq keyfreq-excluded-regexp nil)
 
   ;; (defun turnon-keyfreq-mode ()
   ;;   "Turn on keyfreq."
@@ -2944,6 +2959,8 @@ company-quickhelp
 ;; {{{
 (use-package ace-pinyin :ensure t
   :defer 1
+  ;; 按拼音首字母跳字：C-: 后在行内按拼音找汉字
+  :bind ("C-:" . ace-pinyin-jump-char-in-line)
   :config
   (setq ace-pinyin-use-avy t)
   (ace-pinyin-global-mode +1)
@@ -3016,6 +3033,17 @@ company-quickhelp
       `(orderless-without-literal . ,(substring pattern 1)))))
   :config
   (add-to-list 'orderless-style-dispatchers #'without-if-bang)
+
+  ;; 反引号前缀走拼音：`zg 匹配「中国」，`bf 匹配「备份」之类。
+  ;; pinyinlib 只在这里用到，函数里现 require，不拖启动。
+  (defun my/orderless-pinyin (component _index _total)
+    "Orderless 派发：` 开头的组件按拼音匹配中文。"
+    (when (string-prefix-p "`" component)
+      (require 'pinyinlib)
+      (cons 'orderless-regexp
+            (pinyinlib-build-regexp-string
+             (substring component 1) nil nil t))))
+  (add-to-list 'orderless-style-dispatchers #'my/orderless-pinyin)
   )
 ;; }}}
 #+end_src
@@ -3792,6 +3820,10 @@ Symbols Nerd Font，缺失时 modeline 上的图标会显示成方块/空白。
   (setq doom-modeline-minor-modes nil)
   ;; UI
   (setq doom-modeline-height 18)
+  ;; modeline 上那条细的滚动位置条（hud）：比百分比数字直观，
+  ;; 高度设 1 让它只占一行像素。
+  (setq doom-modeline-hud t)
+  (setq doom-modeline-hud-min-height 1)
   (setq doom-modeline-icon (display-graphic-p))
   (setq doom-modeline-window-width-limit 85)
   )
@@ -3799,6 +3831,108 @@ Symbols Nerd Font，缺失时 modeline 上的图标会显示成方块/空白。
 #+end_src
 
 ** 主题 theme
+
+#+begin_src emacs-lisp
+;; 主题管线：一明一暗两套，跟随 macOS 系统外观，换主题后同步边框/分屏线颜色
+;; {{{
+(defvar my/light-theme 'solarized-light
+  "系统为浅色时用的主题。")
+(defvar my/dark-theme 'solarized-dark
+  "系统为深色时用的主题。")
+
+(defun my/reapply-themes ()
+  "重新启用 `custom-enabled-themes' 里的主题。
+新 frame（emacsclient / 二次开窗）不会自动带主题，靠它补上。"
+  (dolist (theme custom-enabled-themes)
+    (if (custom-theme-p theme)
+        (enable-theme theme)
+      (load-theme theme t))))
+
+(defun my/set-dividers-and-fringe-color ()
+  "把分屏线（window-divider）和 fringe 的颜色对齐到当前背景色。
+主题自带的分屏线颜色经常和背景差一点，看着像一条脏边。"
+  ;; 只在拿到真实颜色时动手：batch / daemon 还没建图形 frame 时，
+  ;; face-attribute 会返回 unspecified-bg，拿它去设 fringe 等于把颜色清空。
+  (let ((bg (face-attribute 'default :background nil 'default)))
+    (when (and (stringp bg)
+               (not (member bg '("unspecified-bg" "unspecified"))))
+      (dolist (face '(window-divider
+                      window-divider-first-pixel
+                      window-divider-last-pixel))
+        (face-spec-reset-face face)
+        (set-face-foreground face bg))
+      (set-face-background 'fringe bg))))
+
+(defun my/apply-theme (theme)
+  "只保留 THEME 一个主题，并重设边框与 fringe 颜色。"
+  (interactive
+   (list (intern (completing-read "Theme: " (custom-available-themes)))))
+  (mapc #'disable-theme custom-enabled-themes)
+  (setq custom-enabled-themes (list theme))
+  (my/reapply-themes)
+  (my/set-dividers-and-fringe-color))
+
+(defun my/system-appearance ()
+  "返回系统外观，`light' 或 `dark'。"
+  (cond
+   ;; system-appearance.patch 提供这个变量，打过补丁就直接读
+   ((boundp 'ns-system-appearance)
+    (if (eq ns-system-appearance 'light) 'light 'dark))
+   ((eq system-type 'darwin)
+    ;; 没补丁时退回问系统：深色模式下这条命令返回 Dark，浅色模式直接报错
+    (if (string= "Dark"
+                 (string-trim
+                  (shell-command-to-string
+                   "defaults read -g AppleInterfaceStyle 2>/dev/null")))
+        'dark 'light))
+   (t 'dark)))
+
+(defun my/apply-theme-by-appearance (&rest _)
+  "按当前系统外观启用对应的主题。"
+  (let ((theme (if (eq (my/system-appearance) 'light)
+                   my/light-theme
+                 my/dark-theme)))
+    (when theme (my/apply-theme theme)))
+  )
+
+(defvar my/--appearance-cache nil
+  "上一次看到的系统外观，轮询时用来避免重复换主题。")
+
+(defun my/poll-appearance ()
+  "没有外观变化回调时，定时检查一次。"
+  (let ((now (my/system-appearance)))
+    (unless (eq now my/--appearance-cache)
+      (setq my/--appearance-cache now)
+      (my/apply-theme-by-appearance))))
+
+(defun my/follow-system-appearance ()
+  "启动时按系统外观选主题，并跟着系统切。"
+  (cond
+   ((boundp 'ns-system-appearance-change-functions)
+    (add-hook 'ns-system-appearance-change-functions
+              #'my/apply-theme-by-appearance))
+   ((eq system-type 'darwin)
+    (setq my/--appearance-cache (my/system-appearance))
+    (run-with-timer 5 60 #'my/poll-appearance)))
+  (my/apply-theme-by-appearance))
+
+(my/follow-system-appearance)
+
+;; 新 frame、二次开窗时补齐主题与边框色
+(add-hook 'window-setup-hook #'my/reapply-themes)
+(add-hook 'window-setup-hook #'my/set-dividers-and-fringe-color)
+(add-hook 'after-make-frame-functions
+          (lambda (frame)
+            (with-selected-frame frame
+              (my/reapply-themes)
+              (my/set-dividers-and-fringe-color)))
+          ;; 让它在其它 after-make-frame 逻辑之后再跑
+          90)
+;; }}}
+#+end_src
+
+下面是之前试过的 timu-macos，保留作备选（timu 是单主题 + flavour 变量，
+不是明暗两个主题名，要接上面的管线得自己再包一层）：
 
 #+begin_src emacs-lisp :tangle no
 (use-package timu-macos-theme
@@ -4003,7 +4137,9 @@ https://github.com/logangrado/hideshow-orgmode
   (setq
    org-auto-align-tags nil
    org-tags-column 0
-   org-catch-invisible-edits 'show-and-error
+   ;; Org 9.6 起这个变量改名为 org-fold-catch-invisible-edits，旧名已 obsolete，
+   ;; 写旧名等于没设。
+   org-fold-catch-invisible-edits 'show-and-error
    org-special-ctrl-a/e t
    org-insert-heading-respect-content t
 
@@ -4026,6 +4162,30 @@ https://github.com/logangrado/hideshow-orgmode
       (setq org-modern-table t)
     (setq org-modern-table nil)
     )
+
+  ;; checkbox 的勾选态跟着 TODO/DONE 走：未勾用 org-todo 的文字色，已勾用
+  ;; org-done 并加删除线。org-modern 自带 checkbox 样式会和这套 face 抢，
+  ;; 所以把它的 checkbox 关掉，只留我们自己挂的 face。
+  ;; 参考：https://emacs.stackexchange.com/questions/45291
+  (setq org-modern-checkbox nil)
+  (defface org-checkbox-todo-text
+    '((t (:foreground unspecified :inherit org-todo)))
+    "Unchecked org checkbox text.")
+  (defface org-checkbox-done-text
+    '((t (:foreground unspecified :inherit org-done :strike-through t)))
+    "Checked org checkbox text.")
+  (defface org-checkbox-partial-text
+    '((t (:foreground unspecified :inherit org-todo)))
+    "Partially checked org checkbox text.")
+  (font-lock-add-keywords
+   'org-mode
+   `(("^[ \t]*\\(?:[-+*]\\|[0-9]+[).]\\)[ \t]+\\(\\(?:\\[@\\(?:start:\\)?[0-9]+\\][ \t]*\\)?\\[ \\][^\n]*\n\\)"
+      1 'org-checkbox-todo-text prepend)
+     ("^[ \t]*\\(?:[-+*]\\|[0-9]+[).]\\)[ \t]+\\(\\(?:\\[@\\(?:start:\\)?[0-9]+\\][ \t]*\\)?\\[X\\][^\n]*\n\\)"
+      1 'org-checkbox-done-text prepend)
+     ("^[ \t]*\\(?:[-+*]\\|[0-9]+[).]\\)[ \t]+\\(\\(?:\\[@\\(?:start:\\)?[0-9]+\\][ \t]*\\)?\\[-\\][^\n]*\n\\)"
+      1 'org-checkbox-partial-text prepend))
+   'append)
   )
 #+end_src
 
@@ -4082,7 +4242,6 @@ https://github.com/logangrado/hideshow-orgmode
    ("C-c n a" . org-roam-alias-add)
    ("C-c n A" . org-roam-alias-remove)
    ("C-c n c" . org-roam-capture)
-   ("C-c n f" . org-roam-node-find)
    ("C-c n g" . org-roam-graph)
    ("C-c n h" . org-fold-hide-entry)
    ("C-c n i" . org-roam-node-insert)
@@ -4119,6 +4278,96 @@ https://github.com/logangrado/hideshow-orgmode
                  (window-width . 0.33)
                  (window-height . fit-window-to-buffer)))
   )
+;; }}}
+#+end_src
+
+** find node: exact title wins
+
+#+begin_src emacs-lisp
+;; org-roam: find a node, create instead of opening a fuzzy match
+;; {{{
+;; `org-roam-node-find' trusts whatever the completion UI hands back.  With
+;; vertico + orderless the first fuzzy candidate is pre-selected, and RET
+;; runs `vertico-insert' before exiting, so by the time
+;; `minibuffer-exit-hook' fires the input already holds the candidate:
+;; typing "千问" and hitting RET silently opens "蓝猫淘气三千问" instead of
+;; creating 千问.org.  Snapshot on `pre-command-hook' instead, where the
+;; input is still what was typed.  Then:
+;;   exact title or alias -> visit that node
+;;   completed or picked  -> visit the highlighted candidate
+;;   anything else        -> capture a new node with exactly that title
+;; "Picked" covers TAB (`vertico-insert' leaves the full title in the
+;; input) as well as arrow keys and mouse clicks, which move the selection
+;; without touching the input.
+(defvar my/org-roam--typed-input nil
+  "Minibuffer contents as of the last `pre-command-hook' run.")
+
+(defvar my/org-roam--pick-commands
+  '(vertico-next vertico-previous vertico-first vertico-last
+    vertico-next-group vertico-previous-group
+    vertico-scroll-down vertico-scroll-up)
+  "Movement commands that mean a candidate was picked on purpose.")
+
+(defun my/org-roam--record-typed-input ()
+  "Remember the input as it stands before the next command runs."
+  (when (minibufferp)
+    (setq my/org-roam--typed-input (minibuffer-contents-no-properties))))
+
+(defun my/org-roam--picked-p (typed selected)
+  "Non-nil when SELECTED is a candidate the user chose deliberately.
+TYPED is the input from before the exiting command ran.  Whenever the two
+differ completion has substituted the candidate; that counts as a choice
+only if the selection was moved or the exit did not come from RET."
+  (and (not (string= typed selected))
+       (or (not (memq this-command '(vertico-exit exit-minibuffer)))
+           (memq last-command my/org-roam--pick-commands))))
+
+(defun my/org-roam--node-for-input (typed selected candidates)
+  "Return the node TYPED names.
+SELECTED is the string `completing-read' returned, CANDIDATES the alist
+built by `org-roam-node-read--completions'.  Only an exact title or alias
+counts as an existing node; everything else becomes a new node titled
+TYPED."
+  (let ((title (string-trim typed)))
+    (cond
+     ((cdr (assoc typed candidates)))
+     ((and (not (string-empty-p title))
+           (condition-case nil
+               (org-roam-node-from-title-or-alias title)
+             (error nil))))
+     ((string-empty-p title)
+      (or (cdr (assoc selected candidates))
+          (org-roam-node-create :title (string-trim selected))))
+     (t (org-roam-node-create :title title)))))
+
+(defun my/org-roam-node-find (&optional other-window)
+  "Visit a node whose title or alias equals the typed text, else create one.
+With OTHER-WINDOW, visit in another window."
+  (interactive current-prefix-arg)
+  (require 'org-roam)
+  ;; Reset outside the `let': a `let'-binding of this variable would swallow
+  ;; the value the minibuffer hook records, and `typed' would always read "".
+  (setq my/org-roam--typed-input nil)
+  (let* ((candidates (org-roam-node-read--completions))
+         (selected (minibuffer-with-setup-hook
+                       (lambda ()
+                         (add-hook 'pre-command-hook
+                                   #'my/org-roam--record-typed-input nil t))
+                     (completing-read "Node: " candidates nil nil nil
+                                      'org-roam-node-history)))
+         (typed (or my/org-roam--typed-input ""))
+         (node (if (my/org-roam--picked-p typed selected)
+                   (or (cdr (assoc selected candidates))
+                       (org-roam-node-create :title (string-trim selected)))
+                 (my/org-roam--node-for-input typed selected candidates))))
+    (if (org-roam-node-file node)
+        (org-roam-node-visit node other-window)
+      (org-roam-capture- :node node :props '(:finalize find-file)))))
+;; Bound here, not in the `use-package :bind' list: a forward reference
+;; there makes use-package emit a stub definition, and the byte-compiler
+;; then reports the command as defined twice.
+(with-eval-after-load 'org
+  (keymap-set org-mode-map "C-c n f" #'my/org-roam-node-find))
 ;; }}}
 #+end_src
 
@@ -4608,6 +4857,34 @@ org-protocol://roam-node?node=uuid"
   (setq markdown-enable-math t)
   )
 ;; }}}
+#+end_src
+
+** pele（Markdown/Org 内联渲染 Mermaid）
+
+用原生动态模块渲染，不需要 Node.js / mermaid-cli / 浏览器。仓库不在 MELPA，
+用 package-vc 装：
+
+#+begin_src emacs-lisp
+;; 首次安装：M-x package-vc-install RET https://github.com/LuciusChen/pele.el
+;; （装完落 ~/.emacs.d/elpa/pele/；下面的 :if 在它缺失时不会硬报错）
+#+end_src
+
+#+begin_src emacs-lisp
+(unless (locate-library "pele")
+  (message "pele 未安装：M-x package-vc-install https://github.com/LuciusChen/pele.el"))
+
+(use-package pele
+  :ensure nil
+  :if (locate-library "pele")
+  :hook ((markdown-mode . pele-markdown-mode)
+         (markdown-ts-mode . pele-markdown-mode)
+         (org-mode . pele-org-mode))
+  :config
+  ;; 首次渲染时自动下载与本版本配套的模块；不想自动下就设成 'ask
+  (setq pele-module-auto-install 'download
+        pele-font-size 14
+        pele-font-family "Sarasa Mono SC"
+        pele-font-family-mono "Sarasa Mono SC"))
 #+end_src
 
 * ekg

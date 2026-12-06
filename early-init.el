@@ -320,57 +320,6 @@
 (setq use-dialog-box nil)   ;; 鼠标点击不触发弹窗
 ;; mouse:1 ends here
 
-;; [[file:readme.org::*open file][open file:1]]
-;; 快速打开文件
-;; {{{
-(defun my/open-init-file () ;; Emacs init
-  (interactive)
-  (find-file-other-window user-init-file)
-  (delete-other-windows))
-
-(keymap-global-set "C-c E" #'my/open-init-file)
-
-(defun my/open-init-org () ;; Emacs init
-  (interactive)
-  (find-file-other-window
-   (if (file-exists-p "init.org")
-       (expand-file-name "init.org" (concat user-emacs-directory))
-     (expand-file-name "README.org" (concat user-emacs-directory))))
-  (delete-other-windows))
-
-(keymap-global-set "C-c H-e" #'my/open-init-org)
-
-(defun my/open-package-config-org () ;; Emacs third-party Packages
-  (interactive)
-  (find-file-other-window
-   (expand-file-name "package.org" (concat user-emacs-directory)))
-  (delete-other-windows))
-
-(keymap-global-set "C-c H-p" #'my/open-package-config-org)
-
-;; (defun open-goku-file()      ;; Emacs early-init
-;;   (interactive)
-;;   (find-file "~/.config/karabiner.edn")
-;;   (find-file "~/.config/goku/karabiner.edn")
-;; )
-
-(defun my/find-shell-init-file ()
-  "Edit the shell init file (bashrc/zshrc) in another window."
-  (interactive)
-  (let* ((shell (car (reverse (split-string (getenv "SHELL") "/"))))
-         (shell-init-file
-          (cond
-           ((string-equal "zsh" shell)
-            ".zshrc")
-           ((string-equal "bash" shell)
-            ".bashrc")
-           (t
-            (error "Unknown shell")))))
-    (find-file-other-window (expand-file-name shell-init-file (getenv "HOME"))))
-  (delete-other-windows))
-;; }}}
-;; open file:1 ends here
-
 ;; [[file:readme.org::#early-frame][frame:2]]
 ;; UI
 ;; {{{
@@ -391,6 +340,14 @@
 (set-fringe-mode 10)        ;;
 (global-visual-line-mode 1) ;;
 (setq visible-bell t)       ;; 关闭提示声音
+
+;; 非焦点窗口不画光标、不高亮选区：多窗口分屏时视线不会被另一个窗口里的
+;; 光标和 hl-line 抢走。变量在 early-init 设，早于第一帧创建。
+(setq-default cursor-in-non-selected-windows nil)
+(setq highlight-nonselected-windows nil)
+;; 光标滑动动画（cursor-glide.patch 提供）；没打过补丁就没有这个变量。
+(when (boundp 'cursor-animation-duration)
+  (setq cursor-animation-duration 0.1))
 ;; }}}
 ;; frame:2 ends here
 

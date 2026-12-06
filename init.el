@@ -299,10 +299,28 @@ Consider only documented, non-obsolete functions."
 ;; https://emacs-china.org/t/emacs-cursor/6753/12
 ;; make cursor the width of the character it is under i.e. full width of a TAB
 (setq x-stretch-cursor t) ;; When on a tab, make the cursor the tab length.
+
 ;; cursor line: 光标所在行显示/高亮
-;; (global-hl-line-mode t) ;; highlight current line
-(custom-set-faces '(hl-line ((t (:background "grey")))))
+;; 默认 hl-line 只高亮到行尾文字的宽度，右边会缺一截。把 range 取到
+;; (line-beginning-position 2)，让下一行的行首也算进来，高亮才能通栏。
+(setq hl-line-range-function
+      (lambda ()
+        (cons (line-end-position) (line-beginning-position 2))))
+;; 用主题的 highlight face 而不是写死 grey，换主题时高亮色跟着走；
+;; :extend t 让背景一直铺到窗口边缘。
+(custom-set-faces '(hl-line ((t (:inherit highlight :extend t)))))
+(global-hl-line-mode t) ;; highlight current line
 (delete-selection-mode t) ;; 删除选中的文字或选中文字后输入时替换选中的文字
+
+;; face-at-point 读的是光标处的 face，会被 hl-line 的 overlay 盖掉；
+;; 取色时临时关掉它，取完再开。
+(defun my/without-global-hl-line (func &rest args)
+  "Call FUNC with ARGS while `global-hl-line-mode' is temporarily off."
+  (let ((was-enabled (bound-and-true-p global-hl-line-mode)))
+    (when was-enabled (global-hl-line-mode -1))
+    (unwind-protect (apply func args)
+      (when was-enabled (global-hl-line-mode 1)))))
+(advice-add 'face-at-point :around #'my/without-global-hl-line)
 ;; }}}
 ;; 光标和选区 cursor/region/selection:2 ends here
 
@@ -631,9 +649,9 @@ Consider only documented, non-obsolete functions."
 ;; [[file:readme.org::*列 column][列 column:1]]
 (use-package display-fill-column-indicator
   :ensure nil
-  :hook
-  (after-init . global-display-fill-column-indicator-mode)
-  ;; (add-hook 'prog-mode-hook 'display-fill-column-indicator-mode)
+  ;; 只在 prog-mode 画那条竖线；org/markdown 这类纯文本不画，
+  ;; 中文长行本来就靠 visual-line 折行，竖线只是干扰。
+  :hook (prog-mode . display-fill-column-indicator-mode)
   )
 ;; 列 column:1 ends here
 
@@ -1146,6 +1164,57 @@ If no file is associated, just close buffer without prompt for save."
 ;; }}}
 ;; 垃圾筒:1 ends here
 
+;; [[file:readme.org::#open-config-files][快速打开配置文件 quick open config file:1]]
+;; 快速打开文件
+;; {{{
+(defun my/open-init-file () ;; Emacs init
+  (interactive)
+  (find-file-other-window user-init-file)
+  (delete-other-windows))
+
+(keymap-global-set "C-c E" #'my/open-init-file)
+
+(defun my/open-init-org () ;; Emacs init
+  (interactive)
+  (find-file-other-window
+   (if (file-exists-p "init.org")
+       (expand-file-name "init.org" (concat user-emacs-directory))
+     (expand-file-name "README.org" (concat user-emacs-directory))))
+  (delete-other-windows))
+
+(keymap-global-set "C-c H-e" #'my/open-init-org)
+
+(defun my/open-package-config-org () ;; Emacs third-party Packages
+  (interactive)
+  (find-file-other-window
+   (expand-file-name "package.org" (concat user-emacs-directory)))
+  (delete-other-windows))
+
+(keymap-global-set "C-c H-p" #'my/open-package-config-org)
+
+;; (defun open-goku-file()      ;; Emacs early-init
+;;   (interactive)
+;;   (find-file "~/.config/karabiner.edn")
+;;   (find-file "~/.config/goku/karabiner.edn")
+;; )
+
+(defun my/find-shell-init-file ()
+  "Edit the shell init file (bashrc/zshrc) in another window."
+  (interactive)
+  (let* ((shell (car (reverse (split-string (getenv "SHELL") "/"))))
+         (shell-init-file
+          (cond
+           ((string-equal "zsh" shell)
+            ".zshrc")
+           ((string-equal "bash" shell)
+            ".bashrc")
+           (t
+            (error "Unknown shell")))))
+    (find-file-other-window (expand-file-name shell-init-file (getenv "HOME"))))
+  (delete-other-windows))
+;; }}}
+;; 快速打开配置文件 quick open config file:1 ends here
+
 ;; [[file:readme.org::*文件夹][文件夹:1]]
 (use-package emacs
   :ensure nil
@@ -1542,7 +1611,20 @@ Use `mct-sort-sort-by-alpha-length' if no history is available."
   (add-to-list 'auto-mode-alist '("\\.tsx\\'" . tsx-ts-mode))
   (add-to-list 'auto-mode-alist '("\\.ya?ml\\'" . yaml-ts-mode))
   (add-to-list
-   'auto-mode-alist '("\\(?:CMakeLists\\.txt\\|\\.cmake\\)\\'" . cmake-ts-mode)))
+   'auto-mode-alist '("\\(?:CMakeLists\\.txt\\|\\.cmake\\)\\'" . cmake-ts-mode))
+
+  ;; Markdown 的 grammar 是拆开的两块：块级（markdown）+ 行内（markdown-inline）。
+  ;; 只装块级的话，行内代码和强调不会高亮。Emacs 32 自带 markdown-ts-mode，
+  ;; 但 treesit-language-source-alist 里没有这两个源，得自己登记；
+  ;; 装的时候用 M-x treesit-install-language-grammar RET markdown / markdown-inline。
+  (add-to-list 'treesit-language-source-alist
+               '(markdown
+                 . ("https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+                    "split_parser" "tree-sitter-markdown/src")))
+  (add-to-list 'treesit-language-source-alist
+               '(markdown-inline
+                 . ("https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+                    "split_parser" "tree-sitter-markdown-inline/src"))))
 ;; }}}
 ;; tree-sitter: treesit:2 ends here
 
@@ -1677,6 +1759,198 @@ Version: 2018-09-07 2022-09-13"
     (interactive))
   )
 ;; 空白字符/不可见字符:3 ends here
+
+;; [[file:readme.org::*行尾空白 whitespace][行尾空白 whitespace:1]]
+;; 行尾空白：只在写代码/文本的模式里看得见，存盘统一清掉。
+(use-package whitespace
+  :ensure nil
+  :defer t
+  :config
+  (setq whitespace-style
+        '(trailing space-before-tab indentation empty space-after-tab)
+        whitespace-line-column 80))
+
+(setq-default show-trailing-whitespace nil)
+(dolist (hook '(text-mode-hook prog-mode-hook conf-mode-hook))
+  (add-hook hook (lambda () (setq-local show-trailing-whitespace t))))
+
+;; 为什么不在 markdown 里删：Markdown 的"行尾两个空格"是硬换行语法，
+;; delete-trailing-whitespace 会把它删掉，正文排版会跟着变。
+(defun my/delete-trailing-whitespace-unless-markdown ()
+  "Delete trailing whitespace, but keep Markdown hard line breaks intact."
+  (unless (derived-mode-p 'markdown-mode 'markdown-ts-mode)
+    (delete-trailing-whitespace)))
+
+(add-hook 'before-save-hook #'my/delete-trailing-whitespace-unless-markdown)
+;; 行尾空白 whitespace:1 ends here
+
+;; [[file:readme.org::*中英文混排 auto-space][中英文混排 auto-space:1]]
+;; auto-space：中英文之间自动补空格
+;; {{{
+(defcustom my/auto-space-extra-halfwidth-chars '(?% ?> ?<)
+  "额外当作半角字符处理的符号，与汉字相邻时也补空格。"
+  :type '(repeat character)
+  :group 'editing)
+
+(defun my/auto-space-in-comment-p ()
+  "prog-mode 下只在注释里补空格。"
+  (nth 4 (syntax-ppss)))
+
+(defun my/auto-space-applicable-p ()
+  "当前上下文是否应该补空格。"
+  (and (not (minibufferp))
+       (not buffer-read-only)
+       (if (derived-mode-p 'prog-mode)
+           (my/auto-space-in-comment-p)
+         t)))
+
+(defun my/auto-space-chinese-char-p (char)
+  "CHAR 是否属于常用 CJK 统一表意文字区段。"
+  (and char
+       (or (and (>= char #x4e00) (<= char #x9fff))
+           (and (>= char #x3400) (<= char #x4dbf))
+           (and (>= char #x20000) (<= char #x2a6df))
+           (and (>= char #x2a700) (<= char #x2b73f))
+           (and (>= char #x2b740) (<= char #x2b81f))
+           (and (>= char #x2b820) (<= char #x2ceaf)))))
+
+(defun my/auto-space-halfwidth-char-p (char)
+  "CHAR 是否算半角字符（字母、数字、以及自定义的符号）。"
+  (and char
+       (or (and (>= char ?a) (<= char ?z))
+           (and (>= char ?A) (<= char ?Z))
+           (and (>= char ?0) (<= char ?9))
+           (memq char my/auto-space-extra-halfwidth-chars))))
+
+(defun my/auto-space-needed-p (char1 char2)
+  "CHAR1 与 CHAR2 相邻时是否该有一个空格。"
+  (or (and (my/auto-space-chinese-char-p char1)
+           (my/auto-space-halfwidth-char-p char2))
+      (and (my/auto-space-halfwidth-char-p char1)
+           (my/auto-space-chinese-char-p char2))))
+
+(defun my/auto-space-insert-on-self-insert ()
+  "在 `post-self-insert-hook' 里给刚输入的字符前后补空格。"
+  (when (my/auto-space-applicable-p)
+    (let ((current (char-before))
+          (prev (char-before (1- (point))))
+          (next (char-after)))
+      (when (and current prev
+                 (my/auto-space-needed-p prev current)
+                 (not (eq prev ?\s)))
+        (save-excursion (backward-char) (insert " ")))
+      (when (and current next
+                 (my/auto-space-needed-p current next)
+                 (not (eq next ?\s)))
+        (save-excursion (insert " "))))))
+
+(defun my/auto-space-respace-string (text prev-char next-char)
+  "把 TEXT 内部以及两端（PREV-CHAR / NEXT-CHAR）的中英边界补齐空格。"
+  (with-temp-buffer
+    (insert (if prev-char (concat (char-to-string prev-char) text) text))
+    (goto-char (point-min))
+    (while (not (eobp))
+      (let ((current (char-after))
+            (next (char-after (1+ (point)))))
+        (when (and current next
+                   (my/auto-space-needed-p current next))
+          (save-excursion (forward-char) (insert " ")))
+        (forward-char)))
+    (let ((result (buffer-string)))
+      (when prev-char (setq result (substring result 1)))
+      (when (and next-char (> (length result) 0))
+        (let ((last (aref result (1- (length result)))))
+          (when (my/auto-space-needed-p last next-char)
+            (setq result (concat result " ")))))
+      result)))
+
+(defun my/auto-space-yank-advice (orig &rest args)
+  "粘贴后重排粘贴文本的中英边界空格。"
+  (if (my/auto-space-applicable-p)
+      (let ((beg (point))
+            (prev (char-before)))
+        (apply orig args)
+        (let ((text (buffer-substring-no-properties beg (point)))
+              (next (char-after)))
+          (delete-region beg (point))
+          (insert (my/auto-space-respace-string text prev next))))
+    (apply orig args)))
+
+(define-minor-mode my/auto-space-mode
+  "在汉字与半角字符之间自动补空格。"
+  :lighter " Auto-Space"
+  :global t
+  (if my/auto-space-mode
+      (progn
+        (advice-add 'yank :around #'my/auto-space-yank-advice)
+        (advice-add 'yank-pop :around #'my/auto-space-yank-advice)
+        (add-hook 'post-self-insert-hook #'my/auto-space-insert-on-self-insert))
+    (advice-remove 'yank #'my/auto-space-yank-advice)
+    (advice-remove 'yank-pop #'my/auto-space-yank-advice)
+    (remove-hook 'post-self-insert-hook #'my/auto-space-insert-on-self-insert)))
+
+(my/auto-space-mode 1)
+;; }}}
+;; 中英文混排 auto-space:1 ends here
+
+;; [[file:readme.org::*中文标点整理][中文标点整理:1]]
+;; 中英标点整理
+;; {{{
+(defun my/fix-smart-punctuation (beg end)
+  "整理 BEG..END 之间的中英标点与引号。"
+  (interactive "r")
+  (let* ((pairs '(("," . "，") ("\\." . "。") ("!" . "！") ("\\?" . "？")
+                  (":" . "：") (";" . "；")
+                  ("(" . "（") (")" . "）")))
+         (zh "[\u4e00-\u9fff]")
+         (en "[A-Za-z0-9]")
+         (left-double t)
+         (left-single t))
+    (save-excursion
+      ;; 先把弯引号折回直引号，后面统一按上下文重排
+      (goto-char beg)
+      (while (re-search-forward "[\u201c\u201d]" end t) (replace-match "\"" t t))
+      (goto-char beg)
+      (while (re-search-forward "[\u2018\u2019]" end t) (replace-match "'" t t))
+
+      ;; 双引号：靠近汉字才转中文引号
+      (goto-char beg)
+      (while (re-search-forward "\"" end t)
+        (let ((prev (char-before (match-beginning 0)))
+              (next (char-after (match-end 0))))
+          (when (or (and prev (string-match-p zh (char-to-string prev)))
+                    (and next (string-match-p zh (char-to-string next))))
+            (replace-match (if left-double "\u201c" "\u201d") t t)
+            (setq left-double (not left-double)))))
+
+      ;; 单引号同理
+      (goto-char beg)
+      (while (re-search-forward "'" end t)
+        (let ((prev (char-before (match-beginning 0)))
+              (next (char-after (match-end 0))))
+          (when (or (and prev (string-match-p zh (char-to-string prev)))
+                    (and next (string-match-p zh (char-to-string next))))
+            (replace-match (if left-single "\u2018" "\u2019") t t)
+            (setq left-single (not left-single)))))
+
+      ;; 标点：汉字后转全角，英数字之间转回半角
+      (dolist (pair pairs)
+        (goto-char beg)
+        (while (re-search-forward (format "\\(%s\\)%s\\(%s\\|$\\)" zh (car pair) zh) end t)
+          (replace-match (concat "\\1" (cdr pair) "\\2") t))
+        (goto-char beg)
+        (while (re-search-forward (format "\\(%s\\)%s\\s-*" zh (car pair)) end t)
+          (replace-match (concat "\\1" (cdr pair)) t))
+        (goto-char beg)
+        (while (re-search-forward (format "\\(%s\\)%s\\(%s\\)" en (cdr pair) en) end t)
+          (replace-match (concat "\\1" (car pair) "\\2") t))))
+    (message "标点已整理")))
+;; }}}
+;; 中文标点整理:1 ends here
+
+;; [[file:readme.org::*中文标点整理][中文标点整理:2]]
+(keymap-global-set "C-c P" #'my/fix-smart-punctuation)
+;; 中文标点整理:2 ends here
 
 ;; [[file:readme.org::*单词 Word][单词 Word:1]]
 (use-package subword
@@ -2593,6 +2867,22 @@ all open tasks in current Org buffer
 (setq org-fontify-todo-headline nil)
 (setq org-fontify-done-headline nil)
 
+;; 中文紧贴强调标记也能生效
+;; 为什么：org 默认要求强调标记两侧是空白/标点，`中文**加粗**中文` 不生效。
+;;   把 [:nonascii:] 并进标记前后的允许字符集，汉字紧邻标记也认。
+;; 注意：只 setq 变量不够，还要重建匹配正则（org-set-emph-re）并刷新
+;;   element 语法表（org-element-update-syntax），否则字体锁定仍按旧规则走。
+;; 本机实测（Org 9.8.13）：字体高亮已经生效，但 org-element 的对象解析把边界
+;;   字符写死在 `org-element--parse-generic-emphasis' 的 rx 里，不走这个变量，
+;;   所以导出/org-element-context 仍不认中文紧贴的强调。够用就行，不为此改上游函数。
+(with-eval-after-load 'org
+  (setq org-emphasis-regexp-components
+        '("-[:space:]('\"{[:nonascii:]"
+          "-[:space:].,:!?;'\")}\\[[:nonascii:]"
+          "[:space:]" "." 1))
+  (org-set-emph-re 'org-emphasis-regexp-components org-emphasis-regexp-components)
+  (org-element-update-syntax))
+
 ;; 为什么：org-id 链接的自定义 face 整段未启用，当前沿用 org-link 的默认外观；
 ;;   下面这段 defface 与 org-link-set-parameters 留作备用方案，需要时再解注释。
 ;; 依据：org-link-set-parameters 由 ol.el 提供，本机 -Q 实测未加载（fbound 为
@@ -3100,4 +3390,7 @@ all open tasks in current Org buffer
 (add-to-list 'load-path
              (concat user-emacs-directory  "site-lisp"))
 (require 'my-package)
+
+;; 菜单栏中文界面：默认中文，M-x my/menu-bar-toggle-language 中英来回切
+(require 'menu-bar-zh)
 ;; Emacs 插件配置:1 ends here
